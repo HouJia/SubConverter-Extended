@@ -1,0 +1,106 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=99
+STOP=10
+
+PROG=/usr/bin/subconverter-extended
+UPDATER=/usr/libexec/subconverter-extended-update
+SERVICE_LOG=/tmp/subconverter-extended/service.log
+ACTIVE_CONFIG=/tmp/subconverter-extended/service.uci
+
+start_service() {
+	local config_file config_version
+
+	# opkg's default_postinst calls start even for disabled services.
+	[ "${SUBCONVERTER_IPK_SKIP_START:-0}" != 1 ] || return 0
+
+	config_load 'subconverter-extended'
+	config_get config_file service config_file '/etc/subconverter/pref.toml'
+	config_get config_version service config_version 1
+	/usr/libexec/subconverter-extended-runtime-dir || return 1
+	rm -f /tmp/subconverter-extended/runtime.json /tmp/subconverter-extended/active-pref.md5 || return 1
+	if [ -s "$SERVICE_LOG" ]; then
+		tail -c 262144 "$SERVICE_LOG" > "${SERVICE_LOG}.1.tmp" || return 1
+		mv -f "${SERVICE_LOG}.1.tmp" "${SERVICE_LOG}.1" || return 1
+		chmod 0600 "${SERVICE_LOG}.1" || return 1
+	fi
+	: > "$SERVICE_LOG" || return 1
+	chmod 0600 "$SERVICE_LOG" || return 1
+
+	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
+	   [ -s /etc/subconverter/update/pending.json ] && \
+	   [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && [ -x "$UPDATER" ]; then
+		"$UPDATER" recover
+		recovery_result=$?
+		case "$recovery_result" in
+			0) ;;
+			10)
+				# The package was replaced during recovery. Re-enter through the
+				# init script now present on disk instead of continuing stale code.
+				exec /etc/init.d/subconverter-extended start
+				;;
+			*)
+				logger -t subconverter-extended \
+					'Update recovery failed; refusing to start the main service'
+				return 1
+				;;
+		esac
+	fi
+
+	procd_open_instance 'main'
+	procd_set_param command /bin/sh -c \
+		"umask 077; exec \"$PROG\" >>\"$SERVICE_LOG\" 2>&1"
+	procd_set_param env "PREF_PATH=$config_file"
+	procd_append_param env 'SUBCONVERTER_RUNTIME_STATE_FILE=/tmp/subconverter-extended/runtime.json'
+	procd_append_param env 'SUBCONVERTER_LOG_FILE_MAX_BYTES=262144'
+	# A failed migration must not silently widen the listener or change the security profile.
+	if [ "$config_version" = 1 ]; then
+		local key value
+		for key in listen_address listen_port security_profile allow_public_upload resource_control log_level statistics_enabled; do
+			config_get value service "$key"
+			[ -z "$value" ] || procd_append_param env "SUBCONVERTER_$(echo "$key" | tr a-z A-Z)=$value"
+		done
+	fi
+	procd_set_param respawn 3600 5 5
+	procd_set_param term_timeout 30
+	procd_close_instance
+	uci -q show subconverter-extended.service > "$ACTIVE_CONFIG"
+	rm -f /tmp/subconverter-extended/deferred-main-reload
+}
+
+reload_service() {
+	/usr/libexec/subconverter-extended-runtime-dir || return 1
+	# Both daemons share one UCI package. An explicit reload still rereads pref.*.
+	if [ "$1" = config ] && [ -f "$ACTIVE_CONFIG" ] &&
+	   [ "$(uci -q show subconverter-extended.service)" = "$(cat "$ACTIVE_CONFIG")" ]; then
+		return 0
+	fi
+	if [ "$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null)" != ipk ] && \
+	   [ "${SUBCONVERTER_UPDATE_TRANSACTION:-0}" != '1' ] && \
+	   [ -s /etc/subconverter/update/pending.json ]; then
+		logger -t subconverter-extended \
+			'Deferring configuration reload while an update transaction is active'
+		touch /tmp/subconverter-extended/deferred-main-reload
+		return 0
+	fi
+	was_running=0
+	/etc/init.d/subconverter-extended running >/dev/null 2>&1 && was_running=1
+	if [ "$was_running" -ne 1 ]; then
+		rm -f /tmp/subconverter-extended/deferred-main-reload
+		return 0
+	fi
+	stop
+	wait_count=0
+	while /etc/init.d/subconverter-extended running >/dev/null 2>&1; do
+		wait_count=$((wait_count + 1))
+		[ "$wait_count" -lt 40 ] || return 1
+		sleep 1
+	done
+	start || return 1
+	rm -f /tmp/subconverter-extended/deferred-main-reload
+}
+
+service_triggers() {
+	procd_add_config_trigger 'config.change' 'subconverter-extended' /etc/init.d/subconverter-extended reload config
+}

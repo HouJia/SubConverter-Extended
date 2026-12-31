@@ -1,0 +1,315 @@
+#!/usr/bin/ucode
+
+'use strict';
+
+import { access, lstat, mkstemp, popen, readfile } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+import { init_enabled } from 'luci.sys';
+
+const service_name = 'subconverter-extended';
+const config_name = 'subconverter-extended';
+const updater = '/usr/libexec/subconverter-extended-update';
+const update_state = '/tmp/subconverter-extended/update-state.json';
+const update_lock = '/tmp/subconverter-extended/update.lock';
+const update_pending = '/etc/subconverter/update/pending.json';
+const rollback_info = '/etc/subconverter/update/rollback.json';
+const runtime_state = '/tmp/subconverter-extended/runtime.json';
+const active_revision = '/tmp/subconverter-extended/active-pref.md5';
+const preference_files = [ '/etc/subconverter/pref.toml', '/etc/subconverter/pref.yml', '/etc/subconverter/pref.ini' ];
+const service_log = '/tmp/subconverter-extended/service.log';
+const previous_service_log = '/tmp/subconverter-extended/service.log.1';
+const build_info = '/opt/subconverter-extended/BUILD-INFO.json';
+const ubus = connect();
+
+function parse_json(content) {
+	if (!content)
+		return null;
+
+	try {
+		return json(content);
+	} catch (error) {
+		return null;
+	}
+}
+
+function read_command(command) {
+	const process = popen(command, 'r');
+	if (!process)
+		return null;
+
+	const output = process.read('all');
+	process.close();
+	return output;
+}
+
+function manual_updates() {
+	return trim(readfile('/usr/share/subconverter-extended/package-manager') || '') == 'ipk';
+}
+
+function trusted_runtime_dir() {
+	const dir = lstat('/tmp/subconverter-extended');
+	return dir?.type == 'directory' && dir.uid == 0 && !dir.perm.group_write && !dir.perm.other_write;
+}
+
+function update_in_progress() {
+	if (manual_updates())
+		return false;
+	if (access(update_pending))
+		return true;
+	if (!trusted_runtime_dir() || !access(update_lock))
+		return false;
+
+	// The updater reclaims abandoned locks. A new lock may not have a PID yet.
+	const pid = trim(readfile(update_lock + '/pid') || '');
+	return !match(pid, /^[1-9][0-9]*$/) || !!access('/proc/' + pid);
+}
+
+function updater_status() {
+	if (manual_updates()) {
+		const identity = parse_json(readfile(build_info)) || {};
+		return { ok: true, state: 'manual', current_version: identity.version || null, available: false, locked: false };
+	}
+	let result = null;
+
+	if (trusted_runtime_dir())
+		result = parse_json(readfile(update_state));
+
+	if (!result && access(updater))
+		result = parse_json(read_command(`${updater} status 2>/dev/null`));
+
+	if (!result) {
+		return {
+			ok: false,
+			state: 'unavailable',
+			locked: update_in_progress(),
+			error_code: 'update_status_unavailable',
+			error: 'The updater did not return a valid status document'
+		};
+	}
+
+	if (result.ok == null)
+		result.ok = true;
+
+	result.locked = update_in_progress();
+	if (result.rollback_available)
+		result.rollback_version = parse_json(readfile(rollback_info))?.version;
+	return result;
+}
+
+function preference_path(path) {
+	return !path ? preference_files[0] : substr(path, 0, 1) == '/' ? path : '/etc/subconverter/' + path;
+}
+
+function shellquote(value) {
+	return `'${replace(value, "'", "'\\''")}'`;
+}
+
+function service_instance() {
+	const listing = ubus.call('service', 'list', { name: service_name });
+	return listing?.[service_name]?.instances?.main;
+}
+
+function pending_changes(main, file, revision) {
+	if (!main?.running)
+		return false;
+	if (file != preference_path(main.env?.PREF_PATH))
+		return true;
+	const active = trusted_runtime_dir() && readfile(active_revision);
+	if (!active)
+		return false;
+	if (!revision)
+		revision = substr(read_command(`md5sum 2>/dev/null < ${shellquote(file)}`) || '', 0, 32);
+	return substr(active, 0, 32) != revision;
+}
+
+function save_preferences(file, args) {
+	// Pass passwords via an anonymous file descriptor, never in process arguments.
+	const input = mkstemp();
+	if (!input)
+		return null;
+	const changes = sprintf('%J', args.changes);
+	let output = null;
+	// seek() flushes and rewinds the inherited fd. Older ucode returns null on a successful flush().
+	if (input.write(changes) == length(changes) && input.seek(0)) {
+		output = read_command(`/usr/bin/subconverter-extended --preferences save ${shellquote(file)} ${shellquote(args.revision)} <&${input.fileno()} 2>/dev/null`);
+	}
+	input.close();
+	return parse_json(output);
+}
+
+function preferences(args, save) {
+	const uci = cursor();
+	const active = preference_path(uci.get(config_name, 'service', 'config_file'));
+	const file = args.file || active;
+	const context = { file, active_file: active, locked: update_in_progress() };
+	if (file != active && index(preference_files, file) < 0)
+		return { ...context, ok: false, error_code: 'unsupported_path' };
+	if (uci.get(config_name, 'service', 'config_version') != '2')
+		return { ...context, ok: false, error_code: 'migration_required' };
+
+	let result;
+	if (save) {
+		if (context.locked)
+			return { ...context, ok: false, error_code: 'update_in_progress' };
+		if (active != args.active_file)
+			return { ...context, ok: false, error_code: 'preferences_changed' };
+		result = save_preferences(file, args);
+	}
+	else {
+		result = parse_json(read_command(`/usr/bin/subconverter-extended --preferences read ${shellquote(file)} 2>/dev/null`));
+	}
+
+	if (!result)
+		return { ...context, ok: false, error_code: 'editor_unavailable' };
+	if (!result.ok)
+		return { ...context, ...result };
+	if (save && file != active) {
+		if (!uci.set(config_name, 'service', 'config_file', file) || !uci.commit(config_name))
+			return { ...context, ok: false, error_code: 'selection_failed' };
+		context.active_file = file;
+	}
+	if (save && args.apply && system([ '/etc/init.d/subconverter-extended', 'reload' ]) != 0)
+		return { ...context, ok: false, error_code: 'reload_failed' };
+
+	return {
+		...context, ...result,
+		pending: file == context.active_file && pending_changes(service_instance(), file, result.revision)
+	};
+}
+
+function complete_log_lines(output, limit) {
+	if (!output || length(output) <= limit)
+		return output || '';
+
+	output = substr(output, length(output) - limit);
+	const newline = index(output, '\n');
+	return newline >= 0 ? substr(output, newline + 1) : '';
+}
+
+function status() {
+	const main = service_instance();
+	const running = main?.running === true;
+	const file = preference_path(cursor().get(config_name, 'service', 'config_file'));
+	const identity = parse_json(readfile(build_info)) || {};
+	const runtime = running && trusted_runtime_dir() ? parse_json(readfile(runtime_state)) : null;
+	// A stopped or respawned instance can leave a stale runtime document.
+	const configured = runtime && runtime.pid == main.pid && +runtime.listen_port >= 1 && +runtime.listen_port <= 65535;
+
+	return {
+		ok: true,
+		service: {
+			running,
+			enabled: init_enabled(service_name),
+			health: !running ? 'stopped' : configured ? 'configured' : 'starting'
+		},
+		config: {
+			config_file: file,
+			pending: pending_changes(main, file),
+			effective_listen_address: configured ? runtime.listen_address : null,
+			effective_listen_port: configured ? +runtime.listen_port : null,
+			effective_statistics_enabled: configured ? runtime.statistics_enabled : null
+		},
+		build: {
+			version: identity.version || null,
+			revision: identity.revision || null,
+			build_date: identity.build_date || null
+		}
+	};
+}
+
+function logs() {
+	const trusted = trusted_runtime_dir();
+	const previous = trusted && access(previous_service_log)
+		? complete_log_lines(read_command(`tail -c 24001 ${previous_service_log} 2>/dev/null`), 24000) : '';
+	const application = trusted && access(service_log)
+		? complete_log_lines(read_command(`tail -c 24001 ${service_log} 2>/dev/null`), 24000) : '';
+	const system = complete_log_lines(read_command(
+		'logread -e subconverter-extended -l 100 2>/dev/null | tail -c 16001'
+	), 16000);
+	let output = previous + (previous && application ? '\n' : '') + application;
+	if (output && system)
+		output += '\n';
+	output += system;
+
+	return { ok: true, lines: output };
+}
+
+const methods = {
+	preferences: {
+		args: { file: '' },
+		call: function(request) {
+			return preferences(request.args, false);
+		}
+	},
+	save_preferences: {
+		args: { file: '', revision: '', active_file: '', changes: {}, apply: false },
+		call: function(request) {
+			return preferences(request.args, true);
+		}
+	},
+	status: {
+		call: function() {
+			return status();
+		}
+	},
+	update_status: {
+		call: function() {
+			return updater_status();
+		}
+	},
+	logs: {
+		call: function() {
+			return logs();
+		}
+	},
+	service_action: {
+		args: { action: '' },
+		call: function(request) {
+			const action = request.args?.action;
+			if (index([ 'start', 'stop', 'restart', 'enable', 'disable' ], action) < 0)
+				return { ok: false, error_code: 'invalid_service_action', error: 'Unsupported service action' };
+			if (update_in_progress())
+				return { ok: false, error_code: 'update_in_progress', error: 'Service controls are locked during an update transaction' };
+
+			const result = system([ `/etc/init.d/${service_name}`, action ]);
+
+			return {
+				ok: result == 0,
+				action,
+				result,
+				error_code: result == 0 ? null : 'service_action_failed',
+				error: result == 0 ? null : 'The requested service action failed'
+			};
+		}
+	},
+	update_action: {
+		args: { action: '' },
+		call: function(request) {
+			if (manual_updates())
+				return { ok: false, error_code: 'manual_update', error: 'Install the matching Release IPK with opkg install.' };
+			const action = request.args?.action;
+			if (index([ 'check', 'apply', 'rollback' ], action) < 0)
+				return { ok: false, error_code: 'invalid_update_action', error: 'Unsupported update action' };
+			if (update_in_progress())
+				return { ok: false, error_code: 'update_in_progress', error: 'Another update or recovery transaction is active' };
+
+			if (!access(updater))
+				return { ok: false, error_code: 'updater_missing', error: 'The SubConverter-Extended updater is unavailable' };
+
+			// The command contains only a fixed absolute path and an allowlisted token.
+			// Background execution keeps the RPC request alive while its own package,
+			// LuCI resources and rpcd plugin are replaced by an upgrade.
+			const result = system(`${updater} ${action} >/dev/null 2>&1 &`);
+			return {
+				ok: result == 0,
+				accepted: result == 0,
+				action,
+				error_code: result == 0 ? null : 'updater_start_failed',
+				error: result == 0 ? null : 'Unable to start the updater'
+			};
+		}
+	}
+};
+
+return { 'luci.subconverter_extended': methods };

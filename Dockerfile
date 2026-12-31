@@ -1,10 +1,15 @@
 # ========== GO BUILD STAGE ==========
 # 使用 glibc (Debian) 构建 Go 共享库，避免 musl 下 Go runtime 初始化崩溃
-FROM mirror.gcr.io/library/golang:latest AS go-builder
+ARG GO_IMAGE=mirror.gcr.io/library/golang:latest
+ARG DEBIAN_IMAGE=mirror.gcr.io/library/debian:latest
+ARG ALPINE_IMAGE=mirror.gcr.io/library/alpine:latest
+ARG DEBIAN_TRIXIE_IMAGE=mirror.gcr.io/library/debian:trixie
+ARG DEBIAN_TRIXIE_SLIM_IMAGE=mirror.gcr.io/library/debian:trixie-slim
+FROM ${GO_IMAGE} AS go-sources
 
 ARG TARGETARCH
 ARG TARGETVARIANT
-ARG MIHOMO_REF="Meta"
+ARG MIHOMO_REF="Alpha"
 ARG MIHOMO_CACHE_BUST=1
 ARG REFRESH_GO_DEPS=false
 
@@ -18,64 +23,107 @@ RUN apt-get update && \
 # Copy committed Go module files and source.
 COPY bridge/go.mod bridge/go.sum ./
 COPY bridge/converter.go ./
+COPY bridge/age.go ./
+COPY bridge/parser.go ./
+COPY bridge/preprocess.go ./
+COPY bridge/mieru.go ./
+COPY bridge/mrs.go ./
+COPY bridge/cmd/portable-updater/ ./cmd/portable-updater/
 
 RUN set -xe && \
+    retry_go_dependency() { \
+      attempt=1; \
+      while ! "$@"; do \
+        if [ "${attempt}" = 3 ]; then \
+          echo "Go dependency command failed after ${attempt} attempts" >&2; \
+          return 1; \
+        fi; \
+        echo "Go dependency command attempt ${attempt} failed; retrying" >&2; \
+        sleep "$((attempt * 5))"; \
+        attempt="$((attempt + 1))"; \
+      done; \
+    } && \
     if [ "${REFRESH_GO_DEPS}" = "true" ]; then \
       echo "MIHOMO_CACHE_BUST=$MIHOMO_CACHE_BUST" && \
-      go get github.com/metacubex/mihomo@${MIHOMO_REF} && \
-      go get -u all && \
-      go mod tidy; \
+      retry_go_dependency go get github.com/metacubex/mihomo@${MIHOMO_REF} && \
+      mihomo_version="$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)" && \
+      mieru_version="$(go list -m -f '{{.Version}}' github.com/enfein/mieru/v3)" && \
+      protobuf_version="$(go list -m -f '{{.Version}}' google.golang.org/protobuf)" && \
+      test -n "${mihomo_version}" && test -n "${mieru_version}" && test -n "${protobuf_version}" && \
+      retry_go_dependency go get -u all && \
+      retry_go_dependency go get \
+        "github.com/metacubex/mihomo@${mihomo_version}" \
+        "github.com/enfein/mieru/v3@${mieru_version}" \
+        "google.golang.org/protobuf@${protobuf_version}" && \
+      go mod tidy && \
+      test "$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)" = "${mihomo_version}" && \
+      test "$(go list -m -f '{{.Version}}' github.com/enfein/mieru/v3)" = "${mieru_version}" && \
+      test "$(go list -m -f '{{.Version}}' google.golang.org/protobuf)" = "${protobuf_version}"; \
     else \
-      go mod download; \
+      retry_go_dependency go mod download; \
     fi
 
-# Copy scripts for scheme generation
-COPY scripts/ ../scripts/
-RUN go run ../scripts/generate_schemes.go mihomo_schemes.h
-RUN go run ../scripts/generate_param_compat.go -o param_compat.h
+COPY scripts/generate_*.go ../scripts/
+COPY scripts/ci/generate-bridge.sh ../scripts/ci/
+RUN bash ../scripts/ci/generate-bridge.sh .
 
-# Build shared library (c-shared mode for musl compatibility)
+FROM go-sources AS go-bridge
+
+# Build the shared library used by the Alpine runtime.
 # 关键修改：
 # 1. 使用 c-shared 模式避免 musl 环境下 Go runtime 初始化问题
 # 2. musl libc 不向构造函数传递 argc/argv，c-archive 模式会导致 Segfault
 # 3. c-shared 模式下 Go runtime 边界清晰，初始化更稳定
-RUN echo "==> Building for $TARGETARCH with c-shared mode (musl compatible)" && \
-    CGO_ENABLED=1 \
-    go build \
+RUN set -xe && \
+    CGO_ENABLED=1 go build \
     -trimpath \
+    -ldflags='-s -w' \
     -buildmode=c-shared \
     -o libmihomo.so \
     .
 
-# Verify build output
-RUN ls -lh libmihomo.so libmihomo.h
+# The updater is only consumed by ci-export. Let C++ start as soon as the
+# bridge is ready, while BuildKit builds the updater for the other target.
+FROM go-bridge AS go-builder
+RUN CGO_ENABLED=0 go build \
+    -trimpath \
+    -ldflags='-s -w' \
+    -o subconverter-update \
+    ./cmd/portable-updater
+
+# Dev CI overrides this empty stage with a local Buildx context.
+FROM scratch AS ccache-seed
 
 # ========== C++ BUILD STAGE ==========
 # 使用 Debian (glibc) 编译，运行时再搬运依赖到 Alpine
-FROM mirror.gcr.io/library/debian:latest AS builder
+FROM ${DEBIAN_IMAGE} AS builder
 ARG THREADS="4"
-ARG SHA=""
-ARG VERSION="dev"
-ARG BUILD_DATE=""
 ARG REFRESH_HEADERS=false
 ARG SOURCE_DEPS_CACHE_BUST=stable
+ARG QUICKJSPP_REF
+ARG LIBCRON_REF
+ARG TOML11_REF
+ARG NLOHMANN_JSON_REF
+ARG INJA_REF
+ARG JPCRE2_REF
 
 WORKDIR /
 
 # 安装 Debian 构建依赖
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    git g++ build-essential cmake python3 python3-pip \
+    git g++ build-essential cmake python3 \
     pkg-config curl \
-    libcurl4-openssl-dev libpcre2-dev rapidjson-dev \
-    libyaml-cpp-dev ca-certificates ninja-build ccache && \
+    libcurl4-openssl-dev libpcre2-dev libboost-dev rapidjson-dev \
+    ca-certificates ninja-build ccache && \
     rm -rf /var/lib/apt/lists/*
 
-# quickjspp
-RUN set -xe && \
+RUN --mount=type=bind,source=scripts/ci/fetch-cpp-dependencies.sh,target=/fetch-deps.sh \
     echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git clone --depth=1 --recurse-submodules --shallow-submodules https://github.com/ftk/quickjspp.git quickjspp && \
-    cd quickjspp && \
+    bash /fetch-deps.sh /
+
+# quickjspp
+RUN cd quickjspp && \
     cmake -DCMAKE_BUILD_TYPE=Release . && \
     make quickjs -j ${THREADS} && \
     install -d /usr/lib/quickjs/ && \
@@ -85,11 +133,8 @@ RUN set -xe && \
     install -m644 quickjspp.hpp /usr/include
 
 # libcron
-RUN set -xe && \
-    echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git clone --depth=1 --recurse-submodules --shallow-submodules https://github.com/PerMalmberg/libcron.git libcron && \
-    cd libcron && \
-    cmake -DCMAKE_BUILD_TYPE=Release . && \
+RUN cd libcron && \
+    cmake -DCMAKE_BUILD_TYPE=Release -S libcron -B . && \
     make libcron -j ${THREADS} && \
     install -m644 libcron/out/Release/liblibcron.a /usr/lib/ && \
     install -d /usr/include/libcron/ && \
@@ -97,42 +142,37 @@ RUN set -xe && \
     install -d /usr/include/date/ && \
     install -m644 libcron/externals/date/include/date/* /usr/include/date/
 
-RUN set -xe && \
-    echo "SOURCE_DEPS_CACHE_BUST=${SOURCE_DEPS_CACHE_BUST}" && \
-    git clone --depth=1 https://github.com/ToruNiina/toml11.git toml11 && \
-    cd toml11 && \
+RUN cd toml11 && \
     cmake -DCMAKE_CXX_STANDARD=11 . && \
     make install -j ${THREADS}
 
-# Copy Go shared library and module files from go-builder stage
-COPY --from=go-builder /build/bridge/libmihomo.so /usr/lib/
-COPY --from=go-builder /build/bridge/libmihomo.h /usr/include/
-COPY --from=go-builder /build/bridge/go.mod /src/bridge/go.mod
-COPY --from=go-builder /build/bridge/go.sum /src/bridge/go.sum
-
+# Copy Go shared library and module files from the bridge build.
+COPY --from=go-bridge /build/bridge/libmihomo.so /usr/lib/
+COPY --from=go-bridge /build/bridge/libmihomo.h /usr/include/
 # build SubConverter-Extended from THIS repository source
 WORKDIR /src
 COPY . /src
-COPY --from=go-builder /build/bridge/mihomo_schemes.h /src/src/parser/mihomo_schemes.h
-COPY --from=go-builder /build/bridge/param_compat.h /src/src/parser/param_compat.h
+COPY --from=go-bridge /build/bridge/go.mod /src/bridge/go.mod
+COPY --from=go-bridge /build/bridge/go.sum /src/bridge/go.sum
+COPY --from=go-bridge /build/bridge/mihomo_capabilities.json /src/bridge/mihomo_capabilities.json
+COPY --from=go-bridge /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
+COPY --from=go-bridge /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
-      echo "Downloading latest cpp-httplib..." && \
-      curl -fsSL https://raw.githubusercontent.com/yhirose/cpp-httplib/master/httplib.h -o include/httplib.h && \
-      echo "Downloading latest nlohmann/json..." && \
-      curl -fsSL https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp && \
-      echo "Downloading latest inja..." && \
-      curl -fsSL https://raw.githubusercontent.com/pantor/inja/master/single_include/inja/inja.hpp -o include/inja.hpp && \
-      echo "Downloading latest jpcre2..." && \
-      curl -fsSL https://raw.githubusercontent.com/jpcre2/jpcre2/master/src/jpcre2.hpp -o include/jpcre2.hpp && \
-      echo "Copying latest quickjspp from compiled source..." && \
+      echo "Downloading pinned nlohmann/json..." && \
+      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/nlohmann/json/${NLOHMANN_JSON_REF}/single_include/nlohmann/json.hpp" -o include/nlohmann/json.hpp && \
+      echo "Downloading pinned inja..." && \
+      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/pantor/inja/${INJA_REF}/single_include/inja/inja.hpp" -o include/inja.hpp && \
+      echo "Downloading pinned jpcre2..." && \
+      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL "https://raw.githubusercontent.com/jpcre2/jpcre2/${JPCRE2_REF}/src/jpcre2.hpp" -o include/jpcre2.hpp && \
+      echo "Copying pinned quickjspp from compiled source..." && \
       cp /usr/include/quickjspp.hpp include/quickjspp.hpp && \
-      echo "Copying latest libcron headers from compiled source..." && \
+      echo "Copying pinned libcron headers from compiled source..." && \
       rm -rf include/libcron include/date && \
       cp -a /libcron/libcron/include/libcron include/libcron && \
       cp -a /libcron/libcron/externals/date/include/date include/date && \
-      echo "Copying latest toml11 headers from compiled source..." && \
+      echo "Copying pinned toml11 headers from compiled source..." && \
       rm -rf include/toml11 && \
       cp /toml11/include/toml.hpp include/toml.hpp && \
       cp -a /toml11/include/toml11 include/toml11; \
@@ -140,62 +180,110 @@ RUN set -xe && \
       echo "Using committed header libraries"; \
     fi
 
+RUN python3 scripts/ci/patch_quickjspp_allocator.py include/quickjspp.hpp
+
+ARG SHA=""
+ARG VERSION="dev"
+ARG BUILD_DATE=""
+ARG CACHE_CPP=false
 RUN set -xe && \
-    [ -n "${SHA}" ] && sed -i "s|#define BUILD_ID \"[^\"]*\"|#define BUILD_ID \"${SHA}\"|" src/version.h || true && \
-    [ -n "${VERSION}" ] && sed -i "s|#define VERSION \"[^\"]*\"|#define VERSION \"${VERSION}\"|" src/version.h || true && \
-    [ -n "${BUILD_DATE}" ] && sed -i "s|#define BUILD_DATE \"[^\"]*\"|#define BUILD_DATE \"${BUILD_DATE}\"|" src/version.h || true && \
+    BUILD_ID="$(printf '%.7s' "${SHA}")" && \
+    [ -n "${BUILD_ID}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true && \
+    [ -n "${VERSION}" ] && sed -i "s/#define VERSION \"dev\"/#define VERSION \"${VERSION}\"/" src/version.h || true && \
+    [ -n "${BUILD_DATE}" ] && sed -i "s/#define BUILD_DATE \"\"/#define BUILD_DATE \"${BUILD_DATE}\"/" src/version.h || true && \
     mkdir -p bridge && \
+    rm -f bridge/libmihomo.so bridge/libmihomo.a && \
     cp /usr/lib/libmihomo.so bridge/ && \
     cp /usr/include/libmihomo.h bridge/ && \
-    export PATH="/usr/lib/ccache:$PATH" && \
-    export CCACHE_DIR=/tmp/ccache && \
-    export CCACHE_COMPILERCHECK=content && \
+    launcher="" && \
+    if [ "$CACHE_CPP" = true ]; then launcher=ccache; fi && \
     cmake -GNinja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher" \
     -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
     -DCMAKE_POSITION_INDEPENDENT_CODE=OFF \
-    . && \
-    ninja -j ${THREADS}
+    .
+
+COPY --from=ccache-seed / /tmp/ccache/
+# Direct mode checks the contents of previously included headers. Also hash
+# the search tree so a new shadowing header or __has_include match invalidates
+# old manifests. Include extensionless headers and symlink destinations.
+RUN if [ "$CACHE_CPP" = true ]; then \
+      export CCACHE_DIR=/tmp/ccache && \
+      export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=64M && \
+      ninja -j "$THREADS" page_resources && \
+      find /src /usr/include /usr/local/include /usr/lib/gcc -printf '%y %p %l\0' > /tmp/header-paths && \
+      LC_ALL=C sort -z /tmp/header-paths > /tmp/sorted-paths && \
+      sha256sum "$(g++ -print-prog-name=cc1plus)" /usr/bin/as /tmp/sorted-paths > /tmp/compiler-inputs && \
+      export CCACHE_EXTRAFILES=/tmp/compiler-inputs && \
+      ccache --zero-stats && ninja -j "$THREADS" && ccache --show-stats; \
+    else \
+      ninja -j "$THREADS"; \
+    fi
 
 # 收集 glibc 运行时依赖（动态探测，避免固定版本）
 RUN set -xe && \
     mkdir -p /runtime-libs && \
-    ldd /src/subconverter /usr/lib/libmihomo.so | \
-      awk '{for (i=1; i<=NF; i++) if ($i ~ "^/") print $i}' | \
-      sort -u | \
-      while read -r lib; do \
-        if [ -e "$lib" ]; then \
-          mkdir -p "/runtime-libs$(dirname "$lib")" && \
-          cp -aL "$lib" "/runtime-libs$lib"; \
-        fi; \
-      done && \
-    for loader in /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1 /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1; do \
-      if [ -e "$loader" ]; then \
-        mkdir -p "/runtime-libs$(dirname "$loader")" && \
-        cp -aL "$loader" "/runtime-libs$loader"; \
-      fi; \
-    done && \
-    libc_path="$(ldd /src/subconverter | awk '$1 == "libc.so.6" {print $3; exit}')" && \
-    libc_dir="$(dirname "${libc_path:-/lib/x86_64-linux-gnu/libc.so.6}")" && \
-    for extra in libnss_dns.so.2 libnss_files.so.2 libnss_compat.so.2 libresolv.so.2; do \
-      if [ -e "$libc_dir/$extra" ]; then \
-        mkdir -p "/runtime-libs$libc_dir" && \
-        cp -aL "$libc_dir/$extra" "/runtime-libs$libc_dir/$extra"; \
-      fi; \
-    done && \
+    ELF_LIBRARY_PATH="/usr/lib:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/lib64" \
+      bash /src/scripts/ci/copy-elf-runtime-deps.sh /runtime-libs \
+        /src/subconverter \
+        /usr/lib/libmihomo.so \
+        libnss_dns.so.2 \
+        libnss_files.so.2 \
+        libnss_compat.so.2 \
+        libresolv.so.2 && \
+    chmod 0755 /runtime-libs/usr/lib/libmihomo.so && \
     if [ -f /etc/nsswitch.conf ]; then \
       mkdir -p /runtime-libs/etc && \
       cp -aL /etc/nsswitch.conf /runtime-libs/etc/nsswitch.conf; \
     fi
 
+# OpenWrt publishes its cross toolchains for x86-64 Linux hosts. Build this
+# release-only target separately from the glibc Docker and portable binaries.
+FROM ${DEBIAN_TRIXIE_IMAGE} AS openwrt-builder
+ARG OPENWRT_ARCH
+ARG QUICKJSPP_REF
+ARG LIBCRON_REF
+WORKDIR /build
+COPY scripts/ci/openwrt-sources.sh /build/
+RUN bash openwrt-sources.sh
+COPY --from=go-sources /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:${PATH} GOMODCACHE=/go/pkg/mod
+COPY . /src
+COPY --from=go-sources /build/bridge/ /src/bridge/
+ARG THREADS=4
+ARG VERSION=dev
+ARG BUILD_DATE
+ARG SHA
+RUN --mount=type=bind,from=go-sources,source=/go/pkg/mod,target=/go/pkg/mod \
+    bash /src/scripts/ci/build-openwrt-runtime.sh
+
+FROM scratch AS openwrt-export
+COPY --from=openwrt-builder /openwrt-runtime/ /
+
+# Small CI-only export image. It reuses the completed builder cache without
+# loading the full compiler toolchain into the runner's Docker daemon.
+FROM scratch AS ci-export
+COPY --from=builder /src/subconverter /src/subconverter
+COPY --from=go-builder /build/bridge/subconverter-update /src/subconverter-update
+COPY --from=builder /runtime-libs /runtime-libs
+COPY --from=builder /src/bridge /src/bridge
+COPY --from=builder /src/src/parser/mihomo_schemes.h /src/src/parser/mihomo_schemes.h
+COPY --from=builder /src/src/parser/param_compat.h /src/src/parser/param_compat.h
+COPY --from=builder /src/include /src/include
+CMD ["/src/subconverter"]
+
+FROM ci-export AS ci-export-with-cache
+COPY --from=builder /tmp/ccache/ /ccache/
+
 # ========== FINAL STAGE ==========
 # Alpine 运行时 + 搬运 glibc 依赖（不固定版本）
-FROM mirror.gcr.io/library/alpine:latest
+FROM ${ALPINE_IMAGE}
 
 ARG VERSION="dev"
 ARG SHA=""
 ARG BUILD_DATE=""
+ARG DEPENDENCY_SNAPSHOT_SHA=""
 LABEL \
   org.opencontainers.image.title="SubConverter-Extended" \
   org.opencontainers.image.description="A Modern Evolution of subconverter; an enhanced implementation aligned with Mihomo configuration" \
@@ -205,6 +293,7 @@ LABEL \
   org.opencontainers.image.version="${VERSION}" \
   org.opencontainers.image.revision="${SHA}" \
   org.opencontainers.image.created="${BUILD_DATE}" \
+  com.aethersailor.dependency-snapshot.sha256="${DEPENDENCY_SNAPSHOT_SHA}" \
   maintainer="Aethersailor"
 
 ENV TZ=Asia/Shanghai
@@ -212,14 +301,10 @@ RUN apk add --no-cache ca-certificates tzdata && \
     ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && \
     echo $TZ > /etc/timezone
 
-COPY --from=builder /src/subconverter /usr/bin/subconverter
+COPY --from=builder --chmod=0755 /src/subconverter /usr/bin/subconverter
 COPY --from=builder /src/base /base/
-COPY --from=builder /usr/lib/libmihomo.so /usr/lib/
+COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
 COPY --from=builder /runtime-libs/ /
-COPY --from=builder /etc/nsswitch.conf /etc/nsswitch.conf
-
-# 确保二进制和库可执行
-RUN chmod +x /usr/bin/subconverter && chmod +x /usr/lib/libmihomo.so
 
 ENV LD_LIBRARY_PATH="/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/lib64:/usr/lib"
 

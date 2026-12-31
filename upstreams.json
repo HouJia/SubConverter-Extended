@@ -1,0 +1,22 @@
+[
+  {
+    "project": "Aethersailor/SubConverter-Extended",
+    "ref": "master",
+    "revision": "056849c21e4af2a716bbde76d821faf3846a8de5",
+    "method": "merge"
+  },
+  {
+    "project": "MetaCubeX/subconverter",
+    "ref": "master",
+    "revision": "36573b35baf754afc1ca2b7989ee0f59188ccf76",
+    "method": "review",
+    "evidence": "现有 UA 参数映射和 TUIC 回归"
+  },
+  {
+    "project": "tindy2013/subconverter",
+    "ref": "master",
+    "revision": "a0d4eab28cb8b6c782d4ce5c3a918de4829b4a72",
+    "method": "review",
+    "evidence": "AnyTLS 与过滤能力对照。构建采用主上游锁文件"
+  }
+]

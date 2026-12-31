@@ -1,0 +1,87 @@
+#!/bin/sh
+set -e
+
+PACKAGE='subconverter-extended'
+
+ensure_section() {
+	local section="$1"
+	local type="$2"
+
+	uci -q get "$PACKAGE.$section" >/dev/null || \
+		uci set "$PACKAGE.$section=$type"
+}
+
+ensure_option() {
+	local section="$1"
+	local option="$2"
+	local value="$3"
+
+	uci -q get "$PACKAGE.$section.$option" >/dev/null || \
+		uci set "$PACKAGE.$section.$option=$value"
+}
+
+ensure_section service service || exit 1
+ensure_option service config_file /etc/subconverter/pref.toml || exit 1
+
+ensure_section update update || exit 1
+ensure_option update enabled 1 || exit 1
+ensure_option update auto_check 1 || exit 1
+ensure_option update auto_install 0 || exit 1
+ensure_option update check_interval 86400 || exit 1
+ensure_option update install_start 03:00 || exit 1
+ensure_option update install_end 05:00 || exit 1
+ensure_option update proxy_mode auto || exit 1
+
+package_manager="$(cat /usr/share/subconverter-extended/package-manager 2>/dev/null || :)"
+if [ "$package_manager" = ipk ]; then
+	uci set "$PACKAGE.update.enabled=0" || exit 1
+	uci set "$PACKAGE.update.auto_check=0" || exit 1
+fi
+
+/usr/libexec/subconverter-extended-runtime-dir || exit 1
+mkdir -p /etc/subconverter/update /tmp/subconverter-extended/cache || exit 1
+
+# A rollback to an earlier LuCI can create overrides even with a v2 config.
+keys='listen_address listen_port security_profile allow_public_upload resource_control log_level statistics_enabled'
+overrides="$(ucode -e '
+	import { cursor } from "uci";
+	const settings = cursor().get_all("subconverter-extended", "service");
+	const changes = {};
+	for (let key in ARGV)
+		if (length(settings[key]))
+			changes[key] = settings[key];
+	if (length(changes))
+		printf("%J", changes);
+' -- $keys)" || exit 1
+if [ -n "$overrides" ]; then
+	file="$(uci -q get "$PACKAGE.service.config_file")" || exit 1
+	case "$file" in /*) ;; *) file="/etc/subconverter/$file" ;; esac
+	if ! /usr/bin/subconverter-extended --preferences migrate "$file" "$overrides" >/dev/null; then
+		uci set "$PACKAGE.service.config_version=1"
+		uci commit "$PACKAGE"
+		logger -t "$PACKAGE" 'Cannot migrate service preferences. Original UCI settings retained.'
+		exit 1
+	fi
+fi
+for key in $keys; do
+	uci -q delete "$PACKAGE.service.$key" || :
+done
+uci set "$PACKAGE.service.config_version=2" || exit 1
+uci commit "$PACKAGE" || exit 1
+
+if [ ! -e /etc/subconverter/base ] && [ ! -L /etc/subconverter/base ]; then
+	ln -s /opt/subconverter-extended/base/base /etc/subconverter/base || exit 1
+fi
+if [ ! -e /etc/subconverter/snippets ] && [ ! -L /etc/subconverter/snippets ]; then
+	ln -s /opt/subconverter-extended/base/snippets /etc/subconverter/snippets || exit 1
+fi
+if [ ! -e /etc/subconverter/cache ] && [ ! -L /etc/subconverter/cache ]; then
+	ln -s /tmp/subconverter-extended/cache /etc/subconverter/cache || exit 1
+fi
+if [ "$package_manager" != ipk ] && command -v apk >/dev/null 2>&1 && \
+   [ ! -e /etc/apk/cache ] && [ ! -L /etc/apk/cache ]; then
+	mkdir -p /etc/apk /opt/subconverter-extended-update/apk-cache || exit 1
+	ln -s /opt/subconverter-extended-update/apk-cache /etc/apk/cache || exit 1
+fi
+
+exit 0

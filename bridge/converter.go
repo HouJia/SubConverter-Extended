@@ -2,46 +2,60 @@ package main
 
 /*
 #include <stdlib.h>
+enum { MRS_OK, MRS_INVALID, MRS_OUTPUT_LIMIT, MRS_DECODE_LIMIT };
 */
 import "C"
 import (
 	"encoding/json"
-	"net/url"
-	"strings"
+	"runtime/debug"
 	"unsafe"
-
-	"github.com/metacubex/mihomo/common/convert"
 )
 
-// preprocessSubscription fixes URL encoding issues in subscription links
-// Decodes the entire URL line to ensure Mihomo parser receives properly unencoded links
-func preprocessSubscription(subscription string) string {
-	lines := strings.Split(subscription, "\n")
-	var result []string
-
-	for _, line := range lines {
-		line = strings.TrimRight(line, " \r")
-		if line == "" {
-			result = append(result, line)
-			continue
-		}
-
-		// Decode the entire URL line
-		// This fixes issues like v2rayN's uuid%3Apassword encoding
-		// Safe for all protocols: url.QueryUnescape only decodes %XX patterns
-		// and leaves structural characters (://, @, ?, #) intact
-		if decoded, err := url.QueryUnescape(line); err == nil {
-			line = decoded
-		}
-		// If decoding fails (malformed %), keep original line
-
-		result = append(result, line)
-	}
-
-	return strings.Join(result, "\n")
+// ReleaseUnusedMemory forces the embedded Go runtime to return unused heap
+// pages after an unusually large subscription parse.
+//
+//export ReleaseUnusedMemory
+func ReleaseUnusedMemory() {
+	debug.FreeOSMemory()
 }
 
-// ConvertSubscription converts V2Ray subscription links to mihomo proxy configs
+// ResolveAgeRecipient validates one Age public or secret key and returns a
+// canonical public recipient plus a SHA-256 fingerprint. Errors intentionally
+// do not include the supplied key.
+//
+//export ResolveAgeRecipient
+func ResolveAgeRecipient(key *C.char) *C.char {
+	if key == nil {
+		result, _ := json.Marshal(ageRecipientResult{Error: "invalid age key"})
+		return C.CString(string(result))
+	}
+
+	resolved, err := resolveAgeRecipient(C.GoString(key))
+	if err != nil {
+		resolved = ageRecipientResult{Error: err.Error()}
+	}
+	result, _ := json.Marshal(resolved)
+	return C.CString(string(result))
+}
+
+// EncryptAgeArmored encrypts a successful configuration response using the
+// resolved public recipient. The OK/ERROR prefix keeps the C boundary simple;
+// valid armored output can never be confused with an error.
+//
+//export EncryptAgeArmored
+func EncryptAgeArmored(data *C.char, recipient *C.char) *C.char {
+	if data == nil || recipient == nil {
+		return C.CString("ERROR\ninvalid age encryption input")
+	}
+
+	encrypted, err := encryptAgeArmored(C.GoString(data), C.GoString(recipient))
+	if err != nil {
+		return C.CString("ERROR\n" + err.Error())
+	}
+	return C.CString("OK\n" + encrypted)
+}
+
+// ConvertSubscription parses native Mihomo provider YAML or URI subscriptions.
 //
 //export ConvertSubscription
 func ConvertSubscription(data *C.char) *C.char {
@@ -52,11 +66,7 @@ func ConvertSubscription(data *C.char) *C.char {
 	// Convert C string to Go string
 	subscription := C.GoString(data)
 
-	// Preprocess subscription to fix URL encoding issues (e.g., v2rayN exported links)
-	subscription = preprocessSubscription(subscription)
-
-	// Call mihomo's converter
-	proxies, err := convert.ConvertsV2Ray([]byte(subscription))
+	proxies, err := parseSubscriptionWithMihomo(subscription)
 	if err != nil {
 		errJSON, _ := json.Marshal(map[string]string{
 			"error": err.Error(),
@@ -74,6 +84,37 @@ func ConvertSubscription(data *C.char) *C.char {
 	}
 
 	return C.CString(string(result))
+}
+
+//export DecodeMrsRuleset
+func DecodeMrsRuleset(data *C.char, size C.size_t, ipcidr C.int, limit C.size_t, result **C.char, resultSize *C.size_t) C.int {
+	status := DecodeMrsRulesetWithBudget(data, size, ipcidr, min(limit, defaultMrsDecodeBytes), defaultMrsDecodeBytes, result, resultSize)
+	if status == C.MRS_DECODE_LIMIT {
+		return C.MRS_OUTPUT_LIMIT
+	}
+	return status
+}
+
+//export DecodeMrsRulesetWithBudget
+func DecodeMrsRulesetWithBudget(data *C.char, size C.size_t, ipcidr C.int, textLimit, decodeLimit C.size_t, result **C.char, resultSize *C.size_t) C.int {
+	if data == nil || uint64(size) > uint64(^uint(0)>>1) {
+		return C.MRS_INVALID
+	}
+	// The C++ owner keeps this binary buffer alive for the synchronous call.
+	input := unsafe.Slice((*byte)(unsafe.Pointer(data)), int(size))
+	text, err := decodeMrsRulesetWithBudget(input, ipcidr != 0, uint64(textLimit), uint64(decodeLimit))
+	if err == errMrsOutputLimit {
+		return C.MRS_OUTPUT_LIMIT
+	}
+	if err == errMrsDecodeLimit {
+		return C.MRS_DECODE_LIMIT
+	}
+	if err != nil {
+		return C.MRS_INVALID
+	}
+	*result = (*C.char)(C.CBytes(text))
+	*resultSize = C.size_t(len(text))
+	return C.MRS_OK
 }
 
 // FreeString frees memory allocated by Go (must be called from C++ after using the result)

@@ -1,10 +1,13 @@
 #include <algorithm>
-#include <iostream>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "handler/settings.h"
+#include "handler/settings_view.h"
 #include "handler/webget.h"
+#include "node_matcher.h"
 #include "nodemanip.h"
 #include "parser/config/proxy.h"
 #include "parser/infoparser.h"
@@ -13,85 +16,19 @@
 #include "parser/subparser.h"
 #include "script/script_quickjs.h"
 #include "subexport.h"
-#include "utils/file_extra.h"
+#include "utils/file.h"
+#include "utils/force_max_cooperation.h"
+#include "utils/bounded_output.h"
 #include "utils/logger.h"
 #include "utils/map_extra.h"
 #include "utils/network.h"
-#include "parser/config/proxy_utils.h"
 #include "utils/regexp.h"
+#include "utils/redact.h"
 #include "utils/string.h"
 #include "utils/urlencode.h"
 
-extern Settings global;
-
-bool applyMatcher(const std::string &rule, std::string &real_rule,
-                  const Proxy &node);
-
 int explodeConf(const std::string &filepath, std::vector<Proxy> &nodes) {
   return explodeConfContent(fileGet(filepath), nodes);
-}
-
-void copyNodes(std::vector<Proxy> &source, std::vector<Proxy> &dest) {
-  std::move(source.begin(), source.end(), std::back_inserter(dest));
-}
-
-static const string_array kSubscriptionFetchUAs = {"ClashMeta", "Clash/1.0",
-                                                   "mihomo", "clash.meta"};
-
-static bool looksLikeFailedSubscriptionBody(const std::string &body) {
-  if (body.empty() || body.size() < 128)
-    return true;
-  if (startsWith(body, "Too Many Requests") || startsWith(body, "Bad Request"))
-    return true;
-  if (body.find("当前客户端已淘汰") != std::string::npos ||
-      body.find("update-required") != std::string::npos)
-    return true;
-  if (body.find("proxies:") == std::string::npos &&
-      body.find("vmess://") == std::string::npos &&
-      body.find("vless://") == std::string::npos &&
-      body.find("trojan://") == std::string::npos &&
-      body.find("ss://") == std::string::npos &&
-      body.size() < 2048)
-    return true;
-  return false;
-}
-
-static std::string
-fetchSubscriptionContent(const std::string &link, const std::string &proxy,
-                         unsigned int cache_ttl, std::string *response_headers,
-                         string_icase_map *request_headers,
-                         FetchContext fetch_context,
-                         const std::string *custom_user_agent) {
-  string_icase_map fetch_headers;
-  if (request_headers)
-    fetch_headers = *request_headers;
-
-  string_array ua_candidates;
-  if (custom_user_agent && !custom_user_agent->empty())
-    ua_candidates = {*custom_user_agent};
-  else
-    ua_candidates = kSubscriptionFetchUAs;
-
-  std::string last_body;
-  for (const std::string &ua : ua_candidates) {
-    fetch_headers["User-Agent"] = ua;
-    std::string extra_headers;
-    std::string body =
-        webGet(link, proxy, cache_ttl, &extra_headers, &fetch_headers,
-               fetch_context);
-    if (response_headers && !extra_headers.empty())
-      *response_headers = extra_headers;
-    last_body = body;
-    if (!looksLikeFailedSubscriptionBody(body)) {
-      if (ua_candidates.size() > 1)
-        writeLog(LOG_TYPE_INFO, "订阅拉取成功，使用 User-Agent：" + ua);
-      return body;
-    }
-    if (ua_candidates.size() > 1)
-      writeLog(LOG_TYPE_WARN, "订阅拉取失败，尝试下一个 User-Agent（当前："
-                                     + ua + "）。");
-  }
-  return last_body;
 }
 
 static bool isBrowserUA(const std::string &ua) {
@@ -111,77 +48,181 @@ static bool isBrowserUA(const std::string &ua) {
   return false;
 }
 
-int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
-             parse_settings &parse_set) {
-  std::string &proxy = *parse_set.proxy, &subInfo = *parse_set.sub_info;
+static void recordParserInvocation(parse_settings &parse_set) {
+  if (parse_set.parser_stats)
+    parse_set.parser_stats->invocations++;
+}
+
+static void recordParserFailure(parse_settings &parse_set) {
+  if (parse_set.parser_stats)
+    parse_set.parser_stats->failures++;
+}
+
+static void filterNodes(std::vector<Proxy> &nodes, const string_array &excluded,
+                        const string_array &included, int groupID,
+                        const std::string &custom_group);
+
+static int addSubscriptionNodes(std::string &link, std::vector<Proxy> &allNodes,
+                                int groupID, parse_settings &parse_set,
+                                const std::string &custom_group,
+                                bool local_source) {
+  ProxyPolicy &proxy = *parse_set.proxy;
+  std::string &subInfo = *parse_set.sub_info;
   string_array &exclude_remarks = *parse_set.exclude_remarks;
   string_array &include_remarks = *parse_set.include_remarks;
-  RegexMatchConfigs &stream_rules = *parse_set.stream_rules;
-  RegexMatchConfigs &time_rules = *parse_set.time_rules;
   string_icase_map *request_headers = parse_set.request_header;
-  bool &authorized = parse_set.authorized;
-
-  ConfType linkType = ConfType::Unknow;
   std::vector<Proxy> nodes;
-  Proxy node;
-  std::string strSub, extra_headers, custom_group;
+  std::string fetched, response_headers;
+  SharedOwnedWebGetAsyncPayload resolved;
 
-  // TODO: replace with startsWith if appropriate
-  link = replaceAllDistinct(link, "\"", "");
+  const std::string source_branch = local_source ? "local" : "sub";
+  if (local_source) {
+    if (parse_set.fetch_context != FetchContext::TrustedConfig) {
+      writeLog(LOG_LEVEL_WARNING,
+               "NODE_SOURCE_FAILED branch=local reason=untrusted_source");
+      return -1;
+    }
+    fetched = fileGet(link);
+  } else if (startsWith(link, "data:") ||
+             startsWith(link, "surge:///install-config") ||
+             (mihomo::isHttpSchemeLink(link) && mihomo::httpHasSubscriptionPath(link))) {
+    writeLog(LOG_LEVEL_VERBOSE, "正在下载订阅数据...");
+    if (startsWith(link, "surge:///install-config"))
+      link = urlDecode(getUrlArg(link, "url"));
+
+    // Replace browser UA with clash.meta to avoid subscription-side blocks.
+    if (request_headers) {
+      auto ua_it = request_headers->find("User-Agent");
+      if (ua_it != request_headers->end() && isBrowserUA(ua_it->second)) {
+        writeLog(LOG_LEVEL_VERBOSE,
+                 "检测到浏览器 UA，已替换为 clash.meta UA 以避免被拦截");
+        ua_it->second = "clash.meta";
+      }
+    }
+
+    const string_icase_map empty_headers;
+    const auto &headers = request_headers ? *request_headers : empty_headers;
+    const bool found = parse_set.resolved_subscription_lookup &&
+        parse_set.resolved_subscription_lookup(
+            link, parse_set.fetch_context, headers, resolved);
+    if (!found && parse_set.require_resolved_subscription) {
+      if (parse_set.missing_subscription_sources)
+        parse_set.missing_subscription_sources->push_back(
+            {link, parse_set.fetch_context, headers});
+      writeLog(LOG_LEVEL_DEBUG,
+               "NODE_SOURCE_SUSPENDED branch=sub reason=needs_fetch");
+      return kAddNodesNeedsFetch;
+    }
+    if (!found)
+      fetched = webGet(link, proxy, effectiveSettings().cacheSubscription,
+                       &response_headers, request_headers, parse_set.fetch_context);
+  } else {
+    // Bare HTTP proxies and Mihomo share links follow subscription filtering.
+    fetched = std::move(link);
+  }
+  const std::string &strSub = resolved ? resolved->content : fetched;
+  const std::string &extra_headers =
+      resolved ? resolved->response_headers : response_headers;
+  if (!strSub.empty()) {
+    if (parse_set.parser_mode == NodeParserMode::MihomoOnly) {
+      recordParserInvocation(parse_set);
+      writeLog(LOG_LEVEL_VERBOSE,
+               "NODE_PARSER_INVOKE parser=mihomo branch=" + source_branch);
+#ifdef USE_MIHOMO_PARSER
+      try {
+        nodes = mihomo::parseSubscription(strSub);
+      } catch (const BoundedOutputExceeded &) {
+        throw;
+      } catch (const std::exception &e) {
+        recordParserFailure(parse_set);
+        writeLog(LOG_LEVEL_ERROR,
+                 "NODE_PARSER_FAILED parser=mihomo branch=" + source_branch +
+                     " detail=" +
+                     summarizeSensitiveTextForLog(e.what()));
+        return -1;
+      }
+      if (nodes.empty()) {
+        recordParserFailure(parse_set);
+        writeLog(LOG_LEVEL_ERROR,
+                 "NODE_PARSER_FAILED parser=mihomo branch=" + source_branch +
+                     " reason=no_nodes");
+        return -1;
+      }
+      writeLog(LOG_LEVEL_VERBOSE,
+               "Mihomo 解析器成功解析 " + std::to_string(nodes.size()) +
+                   " 个节点。");
+#else
+      recordParserFailure(parse_set);
+      writeLog(LOG_LEVEL_ERROR,
+               "NODE_PARSER_FAILED parser=mihomo branch=" + source_branch +
+                   " reason=unavailable");
+      return -1;
+#endif
+    } else {
+      recordParserInvocation(parse_set);
+      writeLog(LOG_LEVEL_VERBOSE,
+               "NODE_PARSER_INVOKE parser=legacy branch=" + source_branch);
+      if (explodeConfContent(strSub, nodes, parse_set.surge_vless) == 0) {
+        recordParserFailure(parse_set);
+        writeLog(LOG_LEVEL_ERROR,
+                 "NODE_PARSER_FAILED parser=legacy branch=" + source_branch +
+                     " reason=no_nodes");
+        return -1;
+      }
+    }
+
+    if (startsWith(strSub, "ssd://")) {
+      getSubInfoFromSSD(strSub, subInfo);
+    } else {
+      if (!getSubInfoFromHeader(extra_headers, subInfo))
+        getSubInfoFromNodes(nodes, *parse_set.stream_rules, *parse_set.time_rules, subInfo);
+    }
+    const size_t input_count = nodes.size();
+    filterNodes(nodes, exclude_remarks, include_remarks, groupID, custom_group);
+    // Avoid retaining a large, mostly filtered source in the merged result.
+    if (allNodes.empty() && nodes.size() == input_count)
+      allNodes = std::move(nodes);
+    else
+      allNodes.insert(allNodes.end(), std::make_move_iterator(nodes.begin()),
+                      std::make_move_iterator(nodes.end()));
+  } else {
+    writeLog(LOG_LEVEL_ERROR,
+             "NODE_SOURCE_FAILED branch=" + source_branch +
+                 (local_source ? " reason=read_empty" : " reason=fetch_empty"));
+    return -1;
+  }
+  return 0;
+}
+
+int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
+             parse_settings &parse_set) {
+  const bool authorized = parse_set.authorized;
+  std::string custom_group;
+
+  std::erase(link, '"');
 
   /// script:filepath,arg1,arg2,...
-  if (authorized)
+  if (authorized && startsWith(link, "script:"))
     script_safe_runner(
         parse_set.js_runtime, parse_set.js_context,
         [&](qjs::Context &ctx) {
-          if (startsWith(link, "script:")) /// process subscription with script
-          {
-            writeLog(0, "发现脚本链接，开始执行...", LOG_LEVEL_INFO);
-            string_array args = split(link.substr(7), ",");
-            if (args.size() >= 1) {
-              std::string script = fileGet(args[0], false);
-              try {
-                ctx.eval(script);
-                args.erase(args.begin()); /// remove script path
-                auto parse = (std::function<std::string(const std::string &,
-                                                        const string_array &)>)
-                                 ctx.eval("parse");
-                switch (args.size()) {
-                case 0:
-                  link = parse("", string_array());
-                  break;
-                case 1:
-                  link = parse(args[0], string_array());
-                  break;
-                default: {
-                  std::string first = args[0];
-                  args.erase(args.begin());
-                  link = parse(first, args);
-                  break;
-                }
-                }
-              } catch (qjs::exception) {
-                script_print_stack(ctx);
-              }
-            }
+          const auto args = split(link.substr(7), ",");
+          if (args.empty())
+            return;
+          try {
+            ctx.eval(fileGet(args.front(), false));
+            auto parse = (std::function<std::string(const std::string &,
+                                                    const string_array &)>)
+                             ctx.eval("parse");
+            const string_array rest = args.size() > 2
+                                          ? string_array(args.begin() + 2, args.end())
+                                          : string_array{};
+            link = parse(args.size() > 1 ? args[1] : "", rest);
+          } catch (const qjs::exception &) {
+            script_print_stack(ctx);
           }
         },
-        global.scriptCleanContext);
-  /*
-  duk_context *ctx = duktape_init();
-  defer(duk_destroy_heap(ctx);)
-  duktape_peval(ctx, script);
-  duk_get_global_string(ctx, "parse");
-  for(size_t i = 1; i < args.size(); i++)
-      duk_push_string(ctx, trim(args[i]).c_str());
-  if(duk_pcall(ctx, args.size() - 1) == 0)
-      link = duktape_get_res_str(ctx);
-  else
-  {
-      writeLog(0, "执行脚本时发生错误：\n" +
-  duktape_get_err_stack(ctx), LOG_LEVEL_ERROR); duk_pop(ctx); /// pop err
-  }
-  */
+        effectiveSettings().scriptCleanContext);
 
   /// tag:group_name,link
   if (startsWith(link, "tag:")) {
@@ -193,534 +234,162 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID,
   }
 
   if (link == "nullnode") {
-    node.GroupId = 0;
-    writeLog(0, "正在添加节点占位符...");
-    allNodes.emplace_back(std::move(node));
+    allNodes.emplace_back();
     return 0;
   }
 
-  bool isMihomoScheme = mihomo::isSupportedSchemeLink(link);
+  const bool use_mihomo_parser =
+      parse_set.parser_mode == NodeParserMode::MihomoOnly;
+  bool explicit_http_node = false;
+  // The node: prefix selects a direct HTTP proxy. Without it, Mihomo
+  // also accepts HTTP URLs as subscription sources.
+  if (startsWith(link, "node:")) {
+    link.erase(0, 5);
+    if (!use_mihomo_parser || !mihomo::isExplicitHttpNodeUri(link))
+      return -1;
+    explicit_http_node = true;
+  }
+  const bool isMihomoScheme =
+      use_mihomo_parser && mihomo::isSupportedSchemeLink(link);
 
-  // Handle pipe separated links recursively
-  if (link.find('|') != std::string::npos && (isLink(link) || isMihomoScheme)) {
-    std::vector<std::string> links = split(link, "|");
-    for (const auto &l : links) {
-      if (l.empty())
-        continue;
-      addNodes(l, allNodes, groupID, parse_set);
+  const bool direct =
+      parse_set.force_direct_link || explicit_http_node ||
+      (!use_mihomo_parser && isLegacyHttpProxyUri(link)) ||
+      startsWith(link, "https://t.me/socks") || startsWith(link, "tg://socks") ||
+      startsWith(link, "https://t.me/http") || startsWith(link, "tg://http") ||
+      startsWith(link, "Netch://");
+  const bool subscription = isLink(link) || isMihomoScheme;
+  const bool install = startsWith(link, "surge:///install-config");
+  const bool local = !direct && !subscription && !install && fileExist(link);
+  if (link.find('|') != std::string::npos &&
+      (subscription || (!direct && install) || local)) {
+    for (const auto &item : split(link, "|")) {
+      if (!item.empty() && addNodes(item, allNodes, groupID, parse_set) == -1 &&
+          !effectiveSettings().skipFailedLinks)
+        return -1;
     }
     return 0;
   }
+  if (!direct && (subscription || install || local))
+    return addSubscriptionNodes(link, allNodes, groupID, parse_set, custom_group, local);
 
-  writeLog(LOG_TYPE_INFO, "已收到链接。");
-  if (startsWith(link, "https://t.me/socks") || startsWith(link, "tg://socks"))
-    linkType = ConfType::SOCKS;
-  else if (startsWith(link, "https://t.me/http") ||
-           startsWith(link, "tg://http"))
-    linkType = ConfType::HTTP;
-  else if (isLink(link) || startsWith(link, "surge:///install-config") ||
-           isMihomoScheme) // Mihomo 节点链接走 SUB case，由新分流逻辑区分
-    linkType = ConfType::SUB;
-  else if (startsWith(link, "Netch://"))
-    linkType = ConfType::Netch;
-  else if (fileExist(link))
-    linkType = ConfType::Local;
-
-  switch (linkType) {
-  case ConfType::SUB: {
-    // Check for multiple links separated by pipe '|'
-    if (link.find('|') != std::string::npos) {
-      std::vector<std::string> links = split(link, "|");
-      for (const auto &l : links) {
-        if (l.empty())
-          continue;
-        // Recursive call or simplified processing for each link
-        // Since we are already inside addNodes, and we know these are likely
-        // links it's safest to treat them as individual subscriptions/nodes
-        addNodes(l, allNodes, groupID, parse_set);
+  if (use_mihomo_parser) {
+    recordParserInvocation(parse_set);
+    writeLog(LOG_LEVEL_VERBOSE,
+             "NODE_PARSER_INVOKE parser=mihomo branch=direct");
+#ifdef USE_MIHOMO_PARSER
+    try {
+      auto parsed_nodes = mihomo::parseSubscription(link);
+      if (parsed_nodes.empty()) {
+        recordParserFailure(parse_set);
+        writeLog(LOG_LEVEL_ERROR,
+                 "NODE_PARSER_FAILED parser=mihomo branch=direct reason=no_nodes");
+        return -1;
       }
-      return 0; // Handled
-    }
-
-    // ========== 智能订阅/节点链接分流逻辑 ==========
-    // 目标：准确区分订阅链接和节点链接，支持多种格式
-
-    bool isSubscription = false; // 订阅链接标志
-    bool isNodeLink = false;     // 节点链接标志
-
-    // 规则 1: HTTP(S) 开头的链接
-    if (mihomo::isHttpSchemeLink(link)) {
-      size_t protocolEnd = link.find("://") + 3;
-      size_t pathStart = link.find("/", protocolEnd);
-      size_t queryStart = link.find("?", protocolEnd);
-
-      // 有查询参数 = 订阅（非常明确）
-      // 例如: https://api.com/sub?token=xxx
-      if (queryStart != link.npos) {
-        isSubscription = true;
-      }
-      // 有实际路径（不只是单个 /）= 订阅
-      // 例如: https://api.com/api/v1/sub
-      else if (pathStart != link.npos) {
-        std::string path = link.substr(pathStart);
-        if (path.length() > 1) { // 路径长度 > 1（不只是尾部 /）
-          isSubscription = true;
-        } else {
-          // 只有单个 "/" = 可能是 HTTP 代理节点
-          // 例如: http://proxy.com:8080/
-          isNodeLink = true;
+      for (auto &node : parsed_nodes) {
+        if (explicit_http_node) {
+          if (node.Type != ProxyType::HTTP)
+            return -1;
+          node.AllowInsecure = parse_set.explicit_http_skip_cert_verify;
         }
+        node.GroupId = groupID;
+        if (!custom_group.empty())
+          node.Group = custom_group;
+        allNodes.emplace_back(std::move(node));
       }
-      // 无路径无参数 = HTTP 代理节点
-      // 例如: http://proxy.com:8080
-      else {
-        isNodeLink = true;
+    } catch (const BoundedOutputExceeded &) {
+      throw;
+    } catch (const std::exception &e) {
+      recordParserFailure(parse_set);
+      writeLog(LOG_LEVEL_ERROR,
+               "NODE_PARSER_FAILED parser=mihomo branch=direct detail=" +
+                   summarizeSensitiveTextForLog(e.what()));
+      return -1;
+    }
+#else
+    recordParserFailure(parse_set);
+    writeLog(LOG_LEVEL_ERROR,
+             "NODE_PARSER_FAILED parser=mihomo branch=direct reason=unavailable");
+    return -1;
+#endif
+  } else {
+    recordParserInvocation(parse_set);
+    writeLog(LOG_LEVEL_VERBOSE,
+             "NODE_PARSER_INVOKE parser=legacy branch=direct");
+    // A Mieru link can yield one node per port binding. The single-node
+    // parser would discard a profile with multiple bindings.
+    if (startsWith(link, "mierus://")) {
+      std::vector<Proxy> parsed_nodes;
+      explodeMierusNodes(link, parsed_nodes);
+      if (parsed_nodes.empty()) {
+        recordParserFailure(parse_set);
+        writeLog(LOG_LEVEL_ERROR,
+                 "NODE_PARSER_FAILED parser=legacy branch=direct reason=no_nodes");
+        return -1;
       }
-    }
-    // 规则 2: 无协议头（无 ://）= 订阅
-    // 用户可能省略 http:// 或 https://
-    // 例如: api.com/sub, example.com/clash?token=xxx, sub.domain.com
-    else if (link.find("://") == link.npos) {
-      isSubscription = true;
-      writeLog(LOG_TYPE_INFO,
-               "检测到无协议头链接，按订阅处理：" +
-                   link);
-    }
-    // 规则 3: 在 SUPPORTED_SCHEMES 中 = 节点链接
-    // 例如: trojan://..., vmess://..., hysteria2://...
-    else {
-      isNodeLink = mihomo::isSupportedSchemeLink(link);
-      // 规则 4: 其他未知协议 = 节点链接（喂给 Mihomo 尝试）
-      // 例如: newproto://..., unknown://...
-      // 让 Mihomo 的静默失败机制过滤无效链接
-      if (!isNodeLink) {
-        isNodeLink = true;
-        writeLog(LOG_TYPE_INFO,
-                 "检测到未知协议，交给 Mihomo 解析器处理：" +
-                     link);
+      for (auto &parsed_node : parsed_nodes) {
+        parsed_node.GroupId = groupID;
+        if (!custom_group.empty())
+          parsed_node.Group = custom_group;
+        allNodes.emplace_back(std::move(parsed_node));
       }
-    }
-
-    // proxy-provider 模式：跳过下载；list=true 时继续走下方 webGet
-    if (isSubscription && !parse_set.fetch_subscription_nodes) {
-      writeLog(LOG_TYPE_INFO, "检测到订阅 URL，跳过下载（将作为 "
-                              "proxy-provider 使用）：" +
-                                  link);
       return 0;
     }
-    if (isSubscription && parse_set.fetch_subscription_nodes) {
-      writeLog(LOG_TYPE_INFO, "list 模式：正在下载订阅 URL：" + link);
-    }
-
-    // 节点链接：直接用 mihomo 解析（不需要 webGet）
-    if (isNodeLink) {
-      writeLog(LOG_TYPE_INFO, "检测到节点链接，正在使用 Mihomo 解析...");
-      strSub = link; // 直接使用链接本身作为解析内容
-    } else {
-      // 其他情况（surge config link 等）：保持原有逻辑
-      writeLog(LOG_TYPE_INFO, "正在下载订阅数据...");
-      if (startsWith(link, "surge:///install-config")) // surge config link
-        link = urlDecode(getUrlArg(link, "url"));
-
-      if (parse_set.fetch_subscription_nodes) {
-        writeLog(LOG_TYPE_INFO,
-                 parse_set.custom_user_agent &&
-                         !parse_set.custom_user_agent->empty()
-                     ? "list 模式拉取订阅，使用请求指定的 User-Agent。"
-                     : "list 模式拉取订阅，按 ClashMeta → Clash/1.0 → mihomo → "
-                       "clash.meta 依次尝试。");
-        strSub = fetchSubscriptionContent(
-            link, proxy, global.cacheSubscription, &extra_headers,
-            request_headers, parse_set.fetch_context,
-            parse_set.custom_user_agent);
-      } else {
-        string_icase_map fetch_headers;
-        string_icase_map *hdr = request_headers;
-        if (request_headers)
-          fetch_headers = *request_headers;
-        if (parse_set.custom_user_agent &&
-            !parse_set.custom_user_agent->empty()) {
-          fetch_headers["User-Agent"] = *parse_set.custom_user_agent;
-          hdr = &fetch_headers;
-        } else if (request_headers) {
-          auto ua_it = fetch_headers.find("User-Agent");
-          if (ua_it != fetch_headers.end() && isBrowserUA(ua_it->second)) {
-            writeLog(LOG_TYPE_INFO,
-                     "检测到浏览器 UA，已替换为 ClashMeta UA 以避免被拦截");
-            ua_it->second = "ClashMeta";
-            hdr = &fetch_headers;
-          }
-        }
-        strSub = webGet(link, proxy, global.cacheSubscription, &extra_headers,
-                        hdr, parse_set.fetch_context);
-      }
-    }
-    /*
-    if(strSub.size() == 0)
-    {
-        //try to get it again with system proxy
-        writeLog(LOG_TYPE_WARN, "无法直接下载订阅，正在使用
-    system proxy."); strProxy = getSystemProxy(); if(strProxy != "")
-        {
-            strSub = webGet(link, strProxy);
-        }
-        else
-            writeLog(LOG_TYPE_WARN, "未设置系统代理，跳过。");
-    }
-    */
-    if (!strSub.empty()) {
-      writeLog(LOG_TYPE_INFO,
-               "正在使用 Mihomo 解析器解析订阅数据...");
-
-#ifdef USE_MIHOMO_PARSER
-      // Use mihomo parser (100% compatible with mihomo)
-      try {
-        auto mihomo_nodes = mihomo::parseSubscription(strSub);
-
-        // Convert mihomo::ProxyNode to SubConverter-Extended's Proxy structure
-        for (const auto &mnode : mihomo_nodes) {
-          Proxy node;
-          node.Remark = mnode.name;
-          node.Type = ProxyType::Unknown; // Will be set based on type string
-
-          // Map mihomo proxy type to SubConverter-Extended ProxyType
-          node.Type = getProxyTypeFromString(mnode.type);
-
-          // Copy all raw params for generic pass-through
-          for (const auto &[key, value] : mnode.params) {
-            node.RawParams[key] = value;
-          }
-
-          // CRITICAL: Preserve original type string from mihomo
-          // This ensures unknown protocols (e.g., linksb) output correctly as
-          // "type: linksb" instead of "type: Unknown" which would break Clash
-          node.RawParams["type"] = mnode.type;
-
-          // Add more types as needed
-
-          node.Hostname = mnode.server;
-          node.Port = mnode.port;
-
-          // Store all additional params for later serialization
-          // (mihomo guarantees these are correct for the protocol)
-          for (const auto &[key, value] : mnode.params) {
-            // These will be used when generating the final config
-            if (key == "password")
-              node.Password = value;
-            else if (key == "cipher" || key == "method")
-              node.EncryptMethod = value;
-            else if (key == "uuid")
-              node.UserId = value;
-            else if (key == "alterId")
-              node.AlterId = std::stoi(value);
-            else if (key == "udp")
-              node.UDP = (value == "true");
-            else if (key == "tls")
-              node.TLSStr = value;
-            else if (key == "sni" || key == "servername")
-              node.ServerName = value;
-            else if (key == "network")
-              node.TransferProtocol = value;
-            else if (key == "ports" || key == "mport")
-              node.Ports = value;
-            else if (key == "hop-interval" || key == "hop_interval")
-              node.HopInterval = to_int(value);
-          }
-
-          nodes.push_back(node);
-        }
-
-        if (nodes.empty()) {
-          writeLog(LOG_TYPE_ERROR,
-                   "Mihomo 解析器未从链接中解析到有效节点：'" + link +
-                       "'！");
-          return -1;
-        }
-
-        writeLog(LOG_TYPE_INFO, "Mihomo 解析器成功解析 " +
-                                    std::to_string(nodes.size()) + " 个节点。");
-        // Debug: Log first node name if available
-        if (!nodes.empty()) {
-          writeLog(LOG_TYPE_INFO, "第一个节点：" + nodes[0].Remark);
-        }
-      } catch (const std::exception &e) {
-        writeLog(LOG_TYPE_ERROR,
-                 "Mihomo 解析器错误：" + std::string(e.what()) +
-                     "，回退到旧解析器。");
-        // Fallback to legacy parser
-        if (explodeConfContent(strSub, nodes) == 0) {
-          writeLog(LOG_TYPE_ERROR, "无效订阅：'" + link + "'！");
-          return -1;
-        }
-      }
-#else
-      // Fallback when mihomo parser is not available
-      if (explodeConfContent(strSub, nodes) == 0) {
-        writeLog(LOG_TYPE_ERROR, "无效订阅：'" + link + "'！");
-        return -1;
-      }
-#endif
-
-      if (startsWith(strSub, "ssd://")) {
-        getSubInfoFromSSD(strSub, subInfo);
-      } else {
-        if (!getSubInfoFromHeader(extra_headers, subInfo))
-          getSubInfoFromNodes(nodes, stream_rules, time_rules, subInfo);
-      }
-      writeLog(LOG_TYPE_INFO,
-               "过滤前节点数：" + std::to_string(nodes.size()));
-      filterNodes(nodes, exclude_remarks, include_remarks, groupID);
-      writeLog(LOG_TYPE_INFO,
-               "过滤后节点数：" + std::to_string(nodes.size()));
-      for (Proxy &x : nodes) {
-        x.GroupId = groupID;
-        if (custom_group.size())
-          x.Group = custom_group;
-      }
-      writeLog(LOG_TYPE_INFO, "正在复制 " + std::to_string(nodes.size()) +
-                                  " 个节点到总节点列表");
-      copyNodes(nodes, allNodes);
-      writeLog(LOG_TYPE_INFO, "总节点列表当前共有 " +
-                                  std::to_string(allNodes.size()) +
-                                  " 个节点");
-    } else {
-      writeLog(LOG_TYPE_ERROR, "无法下载订阅数据。");
+    Proxy node;
+    explode(link, node);
+    if (node.Type == ProxyType::Unknown) {
+      recordParserFailure(parse_set);
+      writeLog(LOG_LEVEL_ERROR,
+               "NODE_PARSER_FAILED parser=legacy branch=direct reason=no_nodes");
       return -1;
     }
-    break;
-  }
-  case ConfType::Local:
-    if (!authorized)
-      return -1;
-    writeLog(LOG_TYPE_INFO, "正在解析配置文件数据...");
-    if (explodeConf(link, nodes) == 0) {
-      writeLog(LOG_TYPE_ERROR, "无效配置文件！");
-      return -1;
-    }
-    if (startsWith(strSub, "ssd://")) {
-      getSubInfoFromSSD(strSub, subInfo);
-    } else {
-      getSubInfoFromNodes(nodes, stream_rules, time_rules, subInfo);
-    }
-    filterNodes(nodes, exclude_remarks, include_remarks, groupID);
-    for (Proxy &x : nodes) {
-      x.GroupId = groupID;
-      if (!custom_group.empty())
-        x.Group = custom_group;
-    }
-    copyNodes(nodes, allNodes);
-    break;
-  default:
-    // 理论上不应该走到这里，因为：
-    // 1. 所有 Mihomo 协议都走 SUB case（由新分流逻辑处理）
-    // 2. HTTP(S)/SOCKS/Netch/Local 都有专门的 case
-    // 如果走到这里，说明有未处理的边缘情况
-    writeLog(LOG_TYPE_WARN,
-             "遇到非预期链接类型，理论上不应发生：" + link);
-    writeLog(LOG_TYPE_INFO, "正在尝试使用 Mihomo 作为回退解析器...");
-
-    // 作为最后的 fallback，尝试喂给 Mihomo
-    strSub = link;
-    if (!strSub.empty()) {
-      writeLog(LOG_TYPE_INFO, "正在使用 Mihomo 解析器处理回退解析...");
-#ifdef USE_MIHOMO_PARSER
-      try {
-        auto mihomo_nodes = mihomo::parseSubscription(strSub);
-        for (const auto &mnode : mihomo_nodes) {
-          Proxy node;
-          node.Remark = mnode.name;
-          node.Type = getProxyTypeFromString(mnode.type);
-          for (const auto &[key, value] : mnode.params) {
-            node.RawParams[key] = value;
-          }
-          node.RawParams["_mihomo_type"] = mnode.type;
-          node.GroupId = groupID;
-          if (!custom_group.empty())
-            node.Group = custom_group;
-          allNodes.emplace_back(std::move(node));
-        }
-      } catch (const std::exception &e) {
-        writeLog(LOG_TYPE_ERROR,
-                 "Mihomo 回退解析失败：" + std::string(e.what()));
-        return -1;
-      }
-#else
-      writeLog(LOG_TYPE_ERROR,
-               "Mihomo 解析器不可用，且没有匹配到其他处理器。");
-      return -1;
-#endif
-    } else {
-      writeLog(LOG_TYPE_ERROR, "默认分支未找到有效链接。");
-      return -1;
-    }
+    node.GroupId = groupID;
+    if (!custom_group.empty())
+      node.Group = custom_group;
+    allNodes.emplace_back(std::move(node));
   }
   return 0;
 }
 
-bool chkIgnore(const Proxy &node, string_array &exclude_remarks,
-               string_array &include_remarks) {
-  bool excluded = false, included = false;
-  // std::string remarks = UTF8ToACP(node.remarks);
-  // std::string remarks = node.remarks;
-  // writeLog(LOG_TYPE_INFO, "正在匹配排除规则...");
-  excluded = std::any_of(exclude_remarks.cbegin(), exclude_remarks.cend(),
-                         [&node](const auto &x) {
-                           std::string real_rule;
-                           if (applyMatcher(x, real_rule, node)) {
-                             if (real_rule.empty())
-                               return true;
-                             return regFind(node.Remark, real_rule);
-                           } else
-                             return false;
-                         });
-  if (include_remarks.size() != 0) {
-    // writeLog(LOG_TYPE_INFO, "正在匹配包含规则...");
-    included = std::any_of(include_remarks.cbegin(), include_remarks.cend(),
-                           [&node](const auto &x) {
-                             std::string real_rule;
-                             if (applyMatcher(x, real_rule, node)) {
-                               if (real_rule.empty())
-                                 return true;
-                               return regFind(node.Remark, real_rule);
-                             } else
-                               return false;
-                           });
-  } else {
-    included = true;
-  }
+namespace {
 
-  return excluded || !included;
+using NodeMatchers = std::vector<NodeMatcher>;
+
+bool matchesAny(NodeMatchers &matchers, const Proxy &node) {
+  return std::any_of(matchers.begin(), matchers.end(),
+                     [&node](NodeMatcher &matcher) { return matcher.matches(node); });
 }
 
-void filterNodes(std::vector<Proxy> &nodes, string_array &exclude_remarks,
-                 string_array &include_remarks, int groupID) {
-  int node_index = 0;
-  auto write_iter = nodes.begin();
-  for (auto iter = nodes.begin(); iter != nodes.end(); ++iter) {
-    if (chkIgnore(*iter, exclude_remarks, include_remarks)) {
-      writeLog(LOG_TYPE_INFO, "节点 " + iter->Group + " - " + iter->Remark +
-                                  " 已被忽略，不会添加。");
-      continue;
-    }
-
-    writeLog(LOG_TYPE_INFO, "节点 " + iter->Group + " - " + iter->Remark +
-                                " 已添加。");
-    iter->Id = node_index;
-    iter->GroupId = groupID;
-    ++node_index;
-    if (write_iter != iter)
-      *write_iter = std::move(*iter);
-    ++write_iter;
+NodeMatchers prepareTransforms(const RegexMatchConfigs &rules,
+                               const extra_settings &ext,
+                               CompiledRegexMode mode) {
+  NodeMatchers matchers;
+  matchers.reserve(rules.size());
+  for (const auto &rule : rules) {
+    if (ext.authorized && !rule.Script.empty())
+      matchers.emplace_back("");
+    else
+      matchers.emplace_back(rule.Match, mode);
   }
-  nodes.erase(write_iter, nodes.end());
-  /*
-  std::vector<std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)>>
-  exclude_patterns, include_patterns;
-  std::vector<std::unique_ptr<pcre2_match_data,
-  decltype(&pcre2_match_data_free)>> exclude_match_data, include_match_data;
-  unsigned int i = 0;
-  PCRE2_SIZE erroroffset;
-  int errornumber, rc;
-
-  for(i = 0; i < exclude_remarks.size(); i++)
-  {
-      std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)>
-  pattern(pcre2_compile(reinterpret_cast<const unsigned
-  char*>(exclude_remarks[i].c_str()), exclude_remarks[i].size(), PCRE2_UTF |
-  PCRE2_MULTILINE | PCRE2_ALT_BSUX, &errornumber, &erroroffset, NULL),
-  &pcre2_code_free); if(!pattern) return;
-      exclude_patterns.emplace_back(std::move(pattern));
-      pcre2_jit_compile(exclude_patterns[i].get(), 0);
-      std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)>
-  match_data(pcre2_match_data_create_from_pattern(exclude_patterns[i].get(),
-  NULL), &pcre2_match_data_free);
-      exclude_match_data.emplace_back(std::move(match_data));
-  }
-  for(i = 0; i < include_remarks.size(); i++)
-  {
-      std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)>
-  pattern(pcre2_compile(reinterpret_cast<const unsigned
-  char*>(include_remarks[i].c_str()), include_remarks[i].size(), PCRE2_UTF |
-  PCRE2_MULTILINE | PCRE2_ALT_BSUX, &errornumber, &erroroffset, NULL),
-  &pcre2_code_free); if(!pattern) return;
-      include_patterns.emplace_back(std::move(pattern));
-      pcre2_jit_compile(include_patterns[i].get(), 0);
-      std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)>
-  match_data(pcre2_match_data_create_from_pattern(include_patterns[i].get(),
-  NULL), &pcre2_match_data_free);
-      include_match_data.emplace_back(std::move(match_data));
-  }
-  writeLog(LOG_TYPE_INFO, "过滤开始。");
-  while(iter != nodes.end())
-  {
-      bool excluded = false, included = false;
-      for(i = 0; i < exclude_patterns.size(); i++)
-      {
-          rc = pcre2_match(exclude_patterns[i].get(), reinterpret_cast<const
-  unsigned char*>(iter->remarks.c_str()), iter->remarks.size(), 0, 0,
-  exclude_match_data[i].get(), NULL); if (rc < 0)
-          {
-              switch(rc)
-              {
-              case PCRE2_ERROR_NOMATCH:
-                  break;
-              default:
-                  return;
-              }
-          }
-          else
-              excluded = true;
-      }
-      if(include_patterns.size() > 0)
-          for(i = 0; i < include_patterns.size(); i++)
-          {
-              rc = pcre2_match(include_patterns[i].get(),
-  reinterpret_cast<const unsigned char*>(iter->remarks.c_str()),
-  iter->remarks.size(), 0, 0, include_match_data[i].get(), NULL); if (rc < 0)
-              {
-                  switch(rc)
-                  {
-                  case PCRE2_ERROR_NOMATCH:
-                      break;
-                  default:
-                      return;
-                  }
-              }
-              else
-                  included = true;
-          }
-      else
-          included = true;
-      if(excluded || !included)
-      {
-          writeLog(LOG_TYPE_INFO, "节点 " + iter->group + " - " +
-  iter->remarks
-  + " 已被忽略，不会添加。"); nodes.erase(iter);
-      }
-      else
-      {
-          writeLog(LOG_TYPE_INFO, "节点 " + iter->group + " - " +
-  iter->remarks
-  + " 已添加。"); iter->id = node_index; iter->groupID = groupID;
-          ++node_index;
-          ++iter;
-      }
-  }
-  */
-  writeLog(LOG_TYPE_INFO, "过滤完成。");
+  return matchers;
 }
 
-void nodeRename(Proxy &node, const RegexMatchConfigs &rename_array,
-                extra_settings &ext) {
-  std::string &remark = node.Remark, original_remark = node.Remark,
-              returned_remark, real_rule;
+void nodeRenamePrepared(Proxy &node, const RegexMatchConfigs &rename_array,
+                        NodeMatchers &prepared,
+                        extra_settings &ext) {
+  std::string &remark = node.Remark;
+  if (rename_array.empty())
+    return;
+  const std::string original_remark = remark;
+  std::string returned_remark;
 
-  for (const RegexMatchConfig &x : rename_array) {
-    if (!x.Script.empty() && ext.authorized) {
+  for (std::size_t index = 0; index < rename_array.size(); ++index) {
+    const RegexMatchConfig &rule = rename_array[index];
+    if (!rule.Script.empty() && ext.authorized) {
       script_safe_runner(
           ext.js_runtime, ext.js_context,
           [&](qjs::Context &ctx) {
-            std::string script = x.Script;
+            std::string script = rule.Script;
             if (startsWith(script, "path:"))
               script = fileGet(script.substr(5), true);
             try {
@@ -734,42 +403,28 @@ void nodeRename(Proxy &node, const RegexMatchConfigs &rename_array,
               script_print_stack(ctx);
             }
           },
-          global.scriptCleanContext);
+          effectiveSettings().scriptCleanContext);
       continue;
     }
-    if (applyMatcher(x.Match, real_rule, node) && real_rule.size())
-      remark = regReplace(remark, real_rule, x.Replace);
+    prepared[index].rename(node, rule.Replace);
   }
   if (remark.empty())
     remark = original_remark;
-  return;
 }
 
-std::string removeEmoji(const std::string &orig_remark) {
-  char emoji_id[2] = {(char)-16, (char)-97};
-  std::string remark = orig_remark;
-  while (true) {
-    if (remark[0] == emoji_id[0] && remark[1] == emoji_id[1])
-      remark.erase(0, 4);
-    else
-      break;
-  }
-  if (remark.empty())
-    return orig_remark;
-  return remark;
-}
-
-std::string addEmoji(const Proxy &node, const RegexMatchConfigs &emoji_array,
-                     extra_settings &ext) {
-  std::string real_rule, ret;
-
-  for (const RegexMatchConfig &x : emoji_array) {
-    if (!x.Script.empty() && ext.authorized) {
+std::string addEmojiPrepared(const Proxy &node,
+                             const RegexMatchConfigs &emoji_array,
+                             NodeMatchers &prepared,
+                             extra_settings &ext) {
+  std::string ret;
+  for (std::size_t index = 0; index < emoji_array.size(); ++index) {
+    const RegexMatchConfig &rule = emoji_array[index];
+    if (!rule.Script.empty() && ext.authorized) {
       std::string result;
       script_safe_runner(
           ext.js_runtime, ext.js_context,
           [&](qjs::Context &ctx) {
-            std::string script = x.Script;
+            std::string script = rule.Script;
             if (startsWith(script, "path:"))
               script = fileGet(script.substr(5), true);
             try {
@@ -784,30 +439,118 @@ std::string addEmoji(const Proxy &node, const RegexMatchConfigs &emoji_array,
               script_print_stack(ctx);
             }
           },
-          global.scriptCleanContext);
+          effectiveSettings().scriptCleanContext);
       if (!result.empty())
         return result;
       continue;
     }
-    if (x.Replace.empty())
+    if (rule.Replace.empty())
       continue;
-    if (applyMatcher(x.Match, real_rule, node) && real_rule.size() &&
-        regFind(node.Remark, real_rule))
-      return x.Replace + " " + node.Remark;
+    if (!prepared[index].remarkPattern().empty() && prepared[index].matches(node))
+      return rule.Replace + " " + node.Remark;
   }
   return node.Remark;
 }
 
+template <class Compare>
+void stableSortCooperatively(std::vector<Proxy> &nodes, Compare compare,
+                             ForceMaxCooperativeBatch &checkpoint) {
+  constexpr std::size_t kSortChunk = 256;
+  for (std::size_t begin = 0; begin < nodes.size(); begin += kSortChunk) {
+    const std::size_t end = std::min(nodes.size(), begin + kSortChunk);
+    std::stable_sort(nodes.begin() + static_cast<std::ptrdiff_t>(begin),
+                     nodes.begin() + static_cast<std::ptrdiff_t>(end), compare);
+    checkpoint.complete(end - begin);
+  }
+  for (std::size_t width = kSortChunk; width < nodes.size();) {
+    const std::size_t step =
+        width > nodes.size() - width ? nodes.size() : width * 2;
+    for (std::size_t begin = 0; begin < nodes.size(); begin += step) {
+      const std::size_t middle = std::min(nodes.size(), begin + width);
+      const std::size_t end = std::min(nodes.size(), begin + step);
+      if (middle != end) {
+        std::inplace_merge(
+            nodes.begin() + static_cast<std::ptrdiff_t>(begin),
+            nodes.begin() + static_cast<std::ptrdiff_t>(middle),
+            nodes.begin() + static_cast<std::ptrdiff_t>(end), compare);
+      }
+      checkpoint.complete(end - begin);
+    }
+    if (width > nodes.size() / 2)
+      break;
+    width *= 2;
+  }
+}
+
+} // namespace
+
+static void filterNodes(std::vector<Proxy> &nodes, const string_array &exclude_remarks,
+                        const string_array &include_remarks, int groupID,
+                        const std::string &custom_group) {
+  const size_t input_count = nodes.size();
+  size_t ignored_count = 0;
+  int node_index = 0;
+  NodeMatchers exclude_matchers(exclude_remarks.begin(), exclude_remarks.end());
+  NodeMatchers include_matchers(include_remarks.begin(), include_remarks.end());
+  ForceMaxCooperativeBatch checkpoint(
+      effectiveSettings().resourceControlEffective == "force_max");
+  auto write_iter = nodes.begin();
+  for (auto iter = nodes.begin(); iter != nodes.end(); ++iter) {
+    if (matchesAny(exclude_matchers, *iter) ||
+        (!include_matchers.empty() && !matchesAny(include_matchers, *iter))) {
+      ignored_count++;
+      checkpoint.complete();
+      continue;
+    }
+
+    iter->Id = node_index;
+    iter->GroupId = groupID;
+    if (!custom_group.empty())
+      iter->Group = custom_group;
+    ++node_index;
+    if (write_iter != iter)
+      *write_iter = std::move(*iter);
+    ++write_iter;
+    checkpoint.complete();
+  }
+  nodes.erase(write_iter, nodes.end());
+  writeLog(LOG_LEVEL_VERBOSE,
+           "NODE_FILTER_RESULT input_count=" + std::to_string(input_count) +
+               " kept_count=" + std::to_string(nodes.size()) +
+               " ignored_count=" + std::to_string(ignored_count));
+  writeLog(LOG_LEVEL_VERBOSE, "过滤完成。");
+}
+
+static std::string removeEmoji(const std::string &remark) {
+  size_t pos = 0;
+  while (pos + 4 <= remark.size() && remark[pos] == static_cast<char>(0xf0) &&
+         remark[pos + 1] == static_cast<char>(0x9f))
+    pos += 4;
+  return pos == remark.size() ? remark : remark.substr(pos);
+}
+
 void preprocessNodes(std::vector<Proxy> &nodes, extra_settings &ext) {
-  std::for_each(nodes.begin(), nodes.end(), [&ext](Proxy &x) {
+  if (nodes.empty() && !ext.sort_flag)
+    return;
+  auto prepared_renames = prepareTransforms(
+      ext.rename_array, ext, CompiledRegexMode::Replace);
+  auto prepared_emojis =
+      ext.add_emoji
+          ? prepareTransforms(ext.emoji_array, ext,
+                                 CompiledRegexMode::Search)
+          : NodeMatchers{};
+  ForceMaxCooperativeBatch checkpoint(
+      effectiveSettings().resourceControlEffective == "force_max");
+  for (Proxy &x : nodes) {
     if (ext.remove_emoji)
       x.Remark = trim(removeEmoji(x.Remark));
 
-    nodeRename(x, ext.rename_array, ext);
+    nodeRenamePrepared(x, ext.rename_array, prepared_renames, ext);
 
     if (ext.add_emoji)
-      x.Remark = addEmoji(x, ext.emoji_array, ext);
-  });
+      x.Remark = addEmojiPrepared(x, ext.emoji_array, prepared_emojis, ext);
+    checkpoint.complete();
+  }
 
   if (ext.sort_flag) {
     bool failed = true;
@@ -836,11 +579,12 @@ void preprocessNodes(std::vector<Proxy> &nodes, extra_settings &ext) {
               script_print_stack(ctx);
             }
           },
-          global.scriptCleanContext);
+          effectiveSettings().scriptCleanContext);
     }
     if (failed)
-      std::stable_sort(
-          nodes.begin(), nodes.end(),
-          [](const Proxy &a, const Proxy &b) { return a.Remark < b.Remark; });
+      stableSortCooperatively(
+          nodes,
+          [](const Proxy &a, const Proxy &b) { return a.Remark < b.Remark; },
+          checkpoint);
   }
 }

@@ -1,143 +1,69 @@
 #include <string>
-#include <cstdarg>
+#include <utility>
+#include <memory>
 
-/*
-#ifdef USE_STD_REGEX
-#include <regex>
-#else
-*/
 #include <jpcre2.hpp>
 using jp = jpcre2::select<char>;
-//#endif // USE_STD_REGEX
 
 #include "regexp.h"
 
-/*
-#ifdef USE_STD_REGEX
-bool regValid(const std::string &reg)
+struct CompiledRegex::Impl
 {
-    try
+    jp::Regex regex;
+    bool valid = false;
+};
+
+CompiledRegex::CompiledRegex(const std::string &pattern, CompiledRegexMode mode)
+    : impl_(std::make_unique<Impl>())
+{
+    if(mode == CompiledRegexMode::FullMatch)
     {
-        std::regex r(reg, std::regex::ECMAScript);
-        return true;
+        impl_->regex.setPattern(pattern).addModifier("m").addPcre2Option(
+            PCRE2_ANCHORED | PCRE2_ENDANCHORED | PCRE2_UTF).compile();
     }
-    catch (std::regex_error &e)
+    else if(mode == CompiledRegexMode::Replace)
     {
-        return false;
+        impl_->regex.setPattern(pattern).addModifier("m").addPcre2Option(
+            PCRE2_UTF | PCRE2_MULTILINE | PCRE2_ALT_BSUX).compile();
     }
+    else
+    {
+        impl_->regex.setPattern(pattern).addModifier("m").addPcre2Option(
+            PCRE2_UTF | PCRE2_ALT_BSUX).compile();
+    }
+    impl_->valid = !!impl_->regex;
 }
 
-bool regFind(const std::string &src, const std::string &match)
+CompiledRegex::~CompiledRegex() = default;
+CompiledRegex::CompiledRegex(CompiledRegex &&) noexcept = default;
+CompiledRegex &CompiledRegex::operator=(CompiledRegex &&) noexcept = default;
+
+bool CompiledRegex::valid() const noexcept
 {
-    try
-    {
-        std::regex::flag_type flags = std::regex::extended | std::regex::ECMAScript;
-        std::string target = match;
-        if(match.find("(?i)") == 0)
-        {
-            target.erase(0, 4);
-            flags |= std::regex::icase;
-        }
-        std::regex reg(target, flags);
-        return regex_search(src, reg);
-    }
-    catch (std::regex_error &e)
-    {
-        return false;
-    }
+    return impl_ && impl_->valid;
 }
 
-std::string regReplace(const std::string &src, const std::string &match, const std::string &rep)
+bool CompiledRegex::matches(const std::string &subject)
 {
-    std::string result = "";
-    try
-    {
-        std::regex::flag_type flags = std::regex::extended | std::regex::ECMAScript;
-        std::string target = match;
-        if(match.find("(?i)") == 0)
-        {
-            target.erase(0, 4);
-            flags |= std::regex::icase;
-        }
-        std::regex reg(target, flags);
-        regex_replace(back_inserter(result), src.begin(), src.end(), reg, rep);
-    }
-    catch (std::regex_error &e)
-    {
-        result = src;
-    }
-    return result;
+    return valid() && impl_->regex.match(&subject);
 }
 
-bool regMatch(const std::string &src, const std::string &match)
+std::string CompiledRegex::replace(const std::string &subject,
+                                   const std::string &replacement,
+                                   bool global)
 {
-    try
-    {
-        std::regex::flag_type flags = std::regex::extended | std::regex::ECMAScript;
-        std::string target = match;
-        if(match.find("(?i)") == 0)
-        {
-            target.erase(0, 4);
-            flags |= std::regex::icase;
-        }
-        std::regex reg(target, flags);
-        return regex_match(src, reg);
-    }
-    catch (std::regex_error &e)
-    {
-        return false;
-    }
+    if(!valid())
+        return subject;
+    return impl_->regex.replace(subject, replacement, global ? "gEx" : "Ex");
 }
 
-int regGetMatch(const std::string &src, const std::string &match, size_t group_count, ...)
-{
-    try
-    {
-        std::regex::flag_type flags = std::regex::extended | std::regex::ECMAScript;
-        std::string target = match;
-        if(match.find("(?i)") == 0)
-        {
-            target.erase(0, 4);
-            flags |= std::regex::icase;
-        }
-        std::regex reg(target, flags);
-        std::smatch result;
-        if(regex_search(src.cbegin(), src.cend(), result, reg))
-        {
-            if(result.size() < group_count - 1)
-                return -1;
-            va_list vl;
-            va_start(vl, group_count);
-            size_t index = 0;
-            while(group_count)
-            {
-                std::string* arg = va_arg(vl, std::string*);
-                if(arg != NULL)
-                    *arg = std::move(result[index]);
-                index++;
-                group_count--;
-            }
-            va_end(vl);
-        }
-        else
-            return -2;
-        return 0;
-    }
-    catch (std::regex_error&)
-    {
-        return -3;
-    }
-}
-
-#else
-*/
 bool regMatch(const std::string &src, const std::string &match)
 {
     jp::Regex reg;
     reg.setPattern(match).addModifier("m").addPcre2Option(PCRE2_ANCHORED|PCRE2_ENDANCHORED|PCRE2_UTF).compile();
     if(!reg)
         return false;
-    return reg.match(src, "g");
+    return reg.match(&src);
 }
 
 bool regFind(const std::string &src, const std::string &match)
@@ -146,7 +72,7 @@ bool regFind(const std::string &src, const std::string &match)
     reg.setPattern(match).addModifier("m").addPcre2Option(PCRE2_UTF|PCRE2_ALT_BSUX).compile();
     if(!reg)
         return false;
-    return reg.match(src, "g");
+    return reg.match(&src);
 }
 
 std::string regReplace(const std::string &src, const std::string &match, const std::string &rep, bool global, bool multiline)
@@ -165,59 +91,61 @@ bool regValid(const std::string &reg)
     return !!r;
 }
 
-int regGetMatch(const std::string &src, const std::string &match, size_t group_count, ...)
+namespace {
+
+jp::VecNum captures(const std::string &src, jp::Regex &regex, bool all)
 {
-    auto result = regGetAllMatch(src, match, false);
-    if(result.empty())
-        return -1;
-    va_list vl;
-    va_start(vl, group_count);
-    size_t index = 0;
-    while(group_count)
+    jp::VecNum matches;
+    if(regex)
     {
-        std::string* arg = va_arg(vl, std::string*);
-        if(arg != nullptr)
-            *arg = std::move(result[index]);
-        index++;
-        group_count--;
-        if(result.size() <= index)
-            break;
+        jp::RegexMatch search;
+        search.setRegexObject(&regex).setSubject(&src).setNumberedSubstringVector(&matches);
+        if(all)
+            search.addModifier("g");
+        search.match();
     }
-    va_end(vl);
-    return 0;
+    return matches;
 }
 
-std::vector<std::string> regGetAllMatch(const std::string &src, const std::string &match, bool group_only)
+} // namespace
+
+bool regExtract(const std::string &src, const std::string &pattern,
+                std::initializer_list<std::string *> outputs)
 {
-    jp::Regex reg;
-    reg.setPattern(match).addModifier("m").addPcre2Option(PCRE2_UTF|PCRE2_ALT_BSUX).compile();
-    jp::VecNum vec_num;
-    jp::RegexMatch rm;
-    size_t count = rm.setRegexObject(&reg).setSubject(src).setNumberedSubstringVector(&vec_num).setModifier("gm").match();
-    std::vector<std::string> result;
-    if(!count)
-        return result;
-    size_t begin = 0;
-    if(group_only)
-        begin = 1;
-    size_t index = begin, match_index = 0;
-    while(true)
+    return CompiledRegex(pattern, CompiledRegexMode::Search).extract(src, outputs);
+}
+
+bool CompiledRegex::extract(const std::string &subject, std::initializer_list<std::string *> outputs)
+{
+    if(!valid())
+        return false;
+    auto matches = captures(subject, impl_->regex, false);
+    if(matches.empty())
+        return false;
+    auto &groups = matches.front();
+    size_t index = 0;
+    for(auto *output : outputs)
     {
-        if(vec_num.size() <= match_index)
+        if(index == groups.size())
             break;
-        if(vec_num[match_index].size() <= index)
-        {
-            match_index++;
-            index = begin;
-            continue;
-        }
-        result.push_back(std::move(vec_num[match_index][index]));
-        index++;
+        if(output)
+            *output = std::move(groups[index]);
+        ++index;
     }
+    return true;
+}
+
+std::vector<std::string> regGetAllMatch(const std::string &src, const std::string &pattern, bool group_only)
+{
+    jp::Regex regex;
+    regex.setPattern(pattern).addModifier("m").addPcre2Option(PCRE2_UTF | PCRE2_ALT_BSUX).compile();
+    auto matches = captures(src, regex, true);
+    std::vector<std::string> result;
+    for(auto &groups : matches)
+        for(size_t index = group_only ? 1 : 0; index < groups.size(); ++index)
+            result.emplace_back(std::move(groups[index]));
     return result;
 }
-
-//#endif // USE_STD_REGEX
 
 std::string regTrim(const std::string &src)
 {

@@ -1,187 +1,272 @@
 name: Build and Push Docker image
+run-name: ${{ inputs.package_version && format('Package {0} from {1} without publishing', inputs.package_version, github.ref_name) || inputs.refresh_dependencies && 'Refresh upstream dependencies on dev' || format('Build {0}', github.ref_name) }}
 
 on:
   push:
     branches:
       - dev
-    tags:
-      - 'v*.*.*'
     paths-ignore:
       - 'README.md'
       - 'README-*.md'
       - 'docker-compose.yml'
-      - '.github/workflows/**'
-      - '!.github/workflows/build-dockerhub.yml'
-  pull_request:
-    branches:
-      - master
-      - dev
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: "Existing release tag to rebuild, e.g. v1.2.3"
-        required: false
+      package_version:
+        description: "Optional vX.Y.Z to build all packages and image archives without publishing. Leave empty for a normal build."
         type: string
-      overwrite_existing_release:
-        description: "Overwrite assets/body of an existing GitHub Release"
-        required: false
-        default: false
+        default: ""
+      refresh_dependencies:
+        description: Refresh all upstream dependencies on dev before building
         type: boolean
-  schedule:
-    - cron: '0 19 * * 0'
-
+        default: false
+  workflow_call:
+    inputs:
+      refresh_dependencies:
+        type: boolean
+        default: false
 permissions:
-  contents: write
+  contents: read
   packages: write
 
 concurrency:
-  group: dockerhub-${{ github.ref_name }}
-  cancel-in-progress: true
+  group: build-core-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  source-head:
+    name: "🧭 Verify Current Source Head"
+    runs-on: ubuntu-latest
+    outputs:
+      current: ${{ steps.verify.outputs.current }}
+    steps:
+      - name: Skip stale branch events
+        id: verify
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const isBranch = context.ref.startsWith('refs/heads/');
+            const checksBranchHead =
+              isBranch &&
+              (context.eventName === 'push' || context.eventName === 'workflow_dispatch');
+
+            if (!checksBranchHead) {
+              core.setOutput('current', 'true');
+              return;
+            }
+
+            const branch = context.ref.slice('refs/heads/'.length);
+            const { data } = await github.rest.repos.getBranch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              branch,
+            });
+            const currentSha = data.commit.sha;
+            const isCurrent = currentSha === context.sha;
+
+            core.setOutput('current', String(isCurrent));
+            if (isCurrent) {
+              core.info(`${context.sha} is still the current head of ${branch}.`);
+            } else if (context.eventName === 'workflow_dispatch') {
+              core.setFailed(
+                `Refusing stale workflow_dispatch event for ${context.sha}; ` +
+                `${branch} now points to ${currentSha}.`
+              );
+            } else {
+              core.notice(
+                `Skipping stale ${context.eventName} event for ${context.sha}; ` +
+                `${branch} now points to ${currentSha}.`
+              );
+            }
+
   prepare:
     name: "🔧 Prepare Metadata"
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-    if: github.actor != 'dependabot[bot]' && !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '[ci skip]') && (github.event_name != 'schedule' || github.ref == 'refs/heads/master')
+    needs: source-head
+    if: >-
+      needs.source-head.outputs.current == 'true' &&
+      (!startsWith(github.ref, 'refs/heads/') ||
+       (!contains(github.event.head_commit.message, '[skip ci]') &&
+        !contains(github.event.head_commit.message, '[ci skip]')))
     outputs:
-      sha_short: ${{ steps.vars.outputs.sha_short }}
-      version: ${{ steps.version.outputs.version }}
-      is_release: ${{ steps.version.outputs.is_release }}
+      sha: ${{ steps.metadata.outputs.sha }}
+      sha_short: ${{ steps.metadata.outputs.sha_short }}
+      version: ${{ steps.metadata.outputs.version }}
+      mode: ${{ steps.metadata.outputs.mode }}
+      is_release: ${{ steps.metadata.outputs.is_release }}
+      build_packages: ${{ steps.metadata.outputs.is_release == 'true' || steps.metadata.outputs.mode == 'package' }}
       tags: ${{ steps.meta.outputs.tags }}
-      build_date: ${{ steps.build_date.outputs.build_date }}
+      build_date: ${{ steps.metadata.outputs.build_date }}
       linux_matrix: ${{ steps.linux_matrix.outputs.matrix }}
+      previous_dockerhub: ${{ steps.preconditions.outputs.previous_dockerhub }}
+      previous_ghcr: ${{ steps.preconditions.outputs.previous_ghcr }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          token: ${{ secrets.PAT_TOKEN || github.token }}
           fetch-depth: 0
 
-      - name: Get short SHA
-        id: vars
-        run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
-
-      - name: Determine version
-        id: version
+      - name: Resolve build metadata
+        id: metadata
+        shell: bash
         env:
-          DISPATCH_RELEASE_TAG: ${{ inputs.release_tag }}
-          OVERWRITE_EXISTING_RELEASE: ${{ inputs.overwrite_existing_release }}
+          REFRESH_DEPENDENCIES: ${{ inputs.refresh_dependencies }}
+          PACKAGE_VERSION: ${{ inputs.package_version }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/}"
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "is_release=true" >> $GITHUB_OUTPUT
-            echo "Detected version from tag: $VERSION"
-          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "$OVERWRITE_EXISTING_RELEASE" == "true" ]]; then
-            git fetch --tags --force origin
+          set -euo pipefail
+          if [[ "$REFRESH_DEPENDENCIES" == true && ( "$GITHUB_REF" != refs/heads/dev || -n "$PACKAGE_VERSION" ) ]]; then
+            echo "::error::Refresh dependencies on dev and merge the resulting snapshot into the target branch."
+            exit 1
+          fi
+          python3 scripts/ci/build_metadata.py \
+            --package-version="$PACKAGE_VERSION" \
+            --github-output "$GITHUB_OUTPUT"
 
-            VERSION="${DISPATCH_RELEASE_TAG:-}"
-            VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
-            VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
+      - name: Verify formal release preconditions
+        id: preconditions
+        if: steps.metadata.outputs.mode == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.metadata.outputs.version }}
+          REVISION: ${{ steps.metadata.outputs.sha }}
+        run: |
+          set -euo pipefail
 
-            if [[ "$VERSION" != v* ]]; then
-              VERSION="v$VERSION"
-            fi
+          if [ "$(git cat-file -t "$GITHUB_REF")" != "tag" ]; then
+            echo "::error::Formal releases require an annotated vX.Y.Z tag."
+            exit 1
+          fi
+          TAG_COMMIT="$(git rev-list -n 1 "$GITHUB_REF")"
+          python3 scripts/ci/release_guard.py \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --ref "$GITHUB_REF" \
+            --github-sha "$GITHUB_SHA" \
+            --checkout-sha "$(git rev-parse HEAD)" \
+            --tag-sha "$TAG_COMMIT"
 
-            if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Invalid release tag '$VERSION'. Use vX.Y.Z, for example v1.2.3."
-              exit 1
-            fi
-
-            if ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
-              echo "::error::Tag '$VERSION' does not exist on origin."
-              exit 1
-            fi
-
-            TAG_COMMIT="$(git rev-list -n 1 "$VERSION")"
-            MASTER_COMMIT="$(git rev-parse HEAD)"
-            echo "Overwrite release tag: $VERSION"
-            echo "Tag commit: $TAG_COMMIT"
-            echo "Master commit used for rebuilt assets: $MASTER_COMMIT"
-
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "is_release=true" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == refs/heads/master ]] && ([[ "${{ github.event_name }}" == "workflow_dispatch" ]] || [[ "${{ github.event_name }}" == "schedule" ]]); then
-            LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
-            if [ -n "$LATEST_TAG" ]; then
-              VERSION="$LATEST_TAG"
-              echo "Detected latest tag: $VERSION"
-            else
-              VERSION="master-$(git rev-parse --short HEAD)"
-              echo "No tags found, using commit hash: $VERSION"
-            fi
-            echo "version=$VERSION" >> $GITHUB_OUTPUT
-            echo "is_release=true" >> $GITHUB_OUTPUT
-            echo "Master branch build (manual/schedule): $VERSION"
-          else
-            echo "version=dev" >> $GITHUB_OUTPUT
-            echo "is_release=false" >> $GITHUB_OUTPUT
-            echo "Using dev version"
+          git fetch --no-tags origin "refs/heads/master:refs/remotes/origin/master"
+          if ! git rev-list --first-parent refs/remotes/origin/master | grep -Fx "$TAG_COMMIT" >/dev/null; then
+            echo "::error::Formal release tag $VERSION must point to a commit on master's first-parent history."
+            exit 1
           fi
 
-      - name: Set build date
-        id: build_date
-        run: echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_OUTPUT
+          release_status="$(curl -sS -o /tmp/release.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$VERSION")"
+          case "$release_status" in
+            404) ;;
+            200)
+              echo "::error::Release $VERSION already exists."
+              exit 1
+              ;;
+            *)
+              cat /tmp/release.json >&2
+              echo "::error::Could not prove that Release $VERSION is absent (HTTP $release_status)."
+              exit 1
+              ;;
+          esac
+
+          for image in aethersailor/subconverter-extended ghcr.io/aethersailor/subconverter-extended; do
+            version_digest="$(bash scripts/ci/registry-tag-digest.sh "$image" "$VERSION")"
+            test "$version_digest" = absent || { echo "::error::$image:$VERSION already exists"; exit 1; }
+            previous="$(bash scripts/ci/registry-tag-digest.sh "$image" latest)"
+            [[ "$previous" =~ ^sha256:[0-9a-f]{64}$ ]]
+            name=dockerhub
+            if [[ "$image" == ghcr.io/* ]]; then name=ghcr; fi
+            echo "previous_$name=$previous" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Refresh dependency snapshot on dev
+        if: github.ref == 'refs/heads/dev' && inputs.refresh_dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/dependency_snapshot.py refresh
+
+      - name: Validate dependency snapshot
+        shell: bash
+        run: python3 scripts/ci/dependency_snapshot.py check
+
+      - name: Export dependency metadata
+        id: dependencies
+        shell: bash
+        run: |
+          python3 scripts/ci/dependency_snapshot.py emit \
+            --github-output "$GITHUB_OUTPUT" \
+            --github-env "$GITHUB_ENV"
+
+      - name: Summarize dependency snapshot
+        shell: bash
+        run: |
+          {
+            echo "### Dependency snapshot"
+            echo
+            echo "Mode: \`${{ steps.metadata.outputs.mode }}\`"
+            echo "Snapshot SHA-256: \`${{ steps.dependencies.outputs.dependency_snapshot_sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload dependency snapshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dependency-snapshot
+          path: scripts/ci/dependencies.lock.json
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Build Linux matrix
         id: linux_matrix
         shell: bash
         run: |
-          if [ "${{ steps.version.outputs.is_release }}" = "true" ]; then
-            {
-              echo 'matrix<<JSON'
-              cat <<'JSON'
-          {"include":[{"arch":"amd64","runner":"ubuntu-latest","dockerfile":"./Dockerfile","builder_platform":"linux/amd64","image_platform":"linux/amd64","builder_tag":"subconverter-temp:amd64-builder","threads":"16","cache_scope":"subconverter-alpine","extract_mode":"shared","extract_generated":"true","openwrt_arches":"x86_64","qemu_platforms":""},{"arch":"arm64","runner":"ubuntu-24.04-arm","dockerfile":"./Dockerfile","builder_platform":"linux/arm64","image_platform":"linux/arm64","builder_tag":"subconverter-temp:arm64-builder","threads":"4","cache_scope":"subconverter-alpine-arm64","extract_mode":"shared","extract_generated":"false","openwrt_arches":"aarch64_generic,aarch64_cortex-a53,aarch64_cortex-a72","qemu_platforms":""},{"arch":"armv7","runner":"ubuntu-latest","dockerfile":"./docker/Dockerfile.armv7-cross","builder_platform":"linux/amd64","image_platform":"linux/arm/v7","builder_tag":"subconverter-temp:armv7-builder","threads":"2","cache_scope":"subconverter-armv7-cross","extract_mode":"root","extract_generated":"false","openwrt_arches":"arm_cortex-a5_vfpv4,arm_cortex-a7,arm_cortex-a7_vfpv4,arm_cortex-a7_neon-vfpv4,arm_cortex-a8_vfpv3,arm_cortex-a9,arm_cortex-a9_neon,arm_cortex-a9_vfpv3-d16,arm_cortex-a15_neon-vfpv4","qemu_platforms":"arm"}]}
-          JSON
-              echo 'JSON'
-            } >> "$GITHUB_OUTPUT"
-          else
-            {
-              echo 'matrix<<JSON'
-              cat <<'JSON'
-          {"include":[{"arch":"amd64","runner":"ubuntu-latest","dockerfile":"./Dockerfile","builder_platform":"linux/amd64","image_platform":"linux/amd64","builder_tag":"subconverter-temp:amd64-builder","threads":"16","cache_scope":"subconverter-alpine","extract_mode":"shared","extract_generated":"true","openwrt_arches":"x86_64","qemu_platforms":""}]}
-          JSON
-              echo 'JSON'
-            } >> "$GITHUB_OUTPUT"
-          fi
+          python3 scripts/ci/build_plan.py matrix \
+            --mode "${{ steps.metadata.outputs.mode }}" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Docker meta
         id: meta
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          IS_RELEASE: ${{ steps.version.outputs.is_release }}
+          VERSION: ${{ steps.metadata.outputs.version }}
+          MODE: ${{ steps.metadata.outputs.mode }}
         run: |
-          {
-            echo 'tags<<EOF'
-            if [ "$IS_RELEASE" = "true" ]; then
-              printf '%s\n' \
-                "aethersailor/subconverter-extended:latest" \
-                "aethersailor/subconverter-extended:${VERSION}" \
-                "ghcr.io/aethersailor/subconverter-extended:latest" \
-                "ghcr.io/aethersailor/subconverter-extended:${VERSION}"
-            fi
-            if [ "${GITHUB_REF}" = "refs/heads/dev" ]; then
-              printf '%s\n' \
-                "aethersailor/subconverter-extended:dev" \
-                "ghcr.io/aethersailor/subconverter-extended:dev"
-            fi
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
+          python3 scripts/ci/build_plan.py tags \
+            --mode "$MODE" \
+            --version "$VERSION" \
+            --github-output "$GITHUB_OUTPUT"
 
   build-linux:
     name: "🐳 Docker Build (${{ matrix.arch }})"
     runs-on: ${{ matrix.runner }}
     needs: prepare
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.linux_matrix) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          token: ${{ github.event_name == 'pull_request' && github.token || secrets.PAT_TOKEN }}
+          persist-credentials: false
           fetch-depth: 0
+
+      - name: Download dependency snapshot
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dependency-snapshot
+          path: dependency-snapshot
+
+      - name: Activate dependency snapshot
+        id: dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp dependency-snapshot/dependencies.lock.json scripts/ci/dependencies.lock.json
+          python3 scripts/ci/dependency_snapshot.py check
+          python3 scripts/ci/dependency_snapshot.py emit \
+            --github-output "$GITHUB_OUTPUT" \
+            --github-env "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         shell: bash
@@ -189,35 +274,16 @@ jobs:
           docker buildx create --name sce-builder --driver docker-container --use
           docker buildx inspect --bootstrap
 
-      - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request'
-        shell: bash
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
-
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        shell: bash
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ github.token }}
-        run: echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
-
       - name: Prepare Docker build args
         id: docker_args
         shell: bash
         env:
           THREADS: ${{ matrix.threads }}
-          SHA: ${{ needs.prepare.outputs.sha_short }}
+          SHA: ${{ needs.prepare.outputs.sha }}
           VERSION: ${{ needs.prepare.outputs.version }}
           BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
-          MIHOMO_REF: Meta
-          MIHOMO_CACHE_BUST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && matrix.extract_generated == 'true' && github.run_id || 'stable' }}
-          SOURCE_DEPS_CACHE_BUST: ${{ github.event_name != 'pull_request' && github.run_id || 'stable' }}
-          REFRESH_GO_DEPS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && matrix.extract_generated == 'true' }}
-          REFRESH_HEADERS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && matrix.extract_generated == 'true' }}
+          REFRESH_GO_DEPS: ${{ github.ref == 'refs/heads/dev' && inputs.refresh_dependencies && matrix.extract_generated == 'true' }}
+          REFRESH_HEADERS: ${{ github.ref == 'refs/heads/dev' && inputs.refresh_dependencies && matrix.extract_generated == 'true' }}
         run: |
           {
             echo 'args<<EOF'
@@ -225,192 +291,219 @@ jobs:
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build to builder stage
+      - name: Restore C++ compiler cache
+        if: needs.prepare.outputs.mode == 'dev' && matrix.arch == 'amd64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ci-export/ccache
+          key: ccache-v3-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-v3-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}-
+
+      - name: Build candidate image and export CI files
+        id: build_image
         shell: bash
         env:
           BUILD_ARGS: ${{ steps.docker_args.outputs.args }}
+          CACHE_CPP: ${{ needs.prepare.outputs.mode == 'dev' && matrix.arch == 'amd64' }}
         run: |
-          set -euo pipefail
-          args=()
-          while IFS= read -r arg; do
-            [ -n "$arg" ] && args+=(--build-arg "$arg")
-          done <<< "$BUILD_ARGS"
-          docker buildx build \
-            --file "${{ matrix.dockerfile }}" \
-            --load \
-            --tag "${{ matrix.builder_tag }}" \
-            --target builder \
-            --platform "${{ matrix.builder_platform }}" \
-            "${args[@]}" \
-            .
+          bash scripts/ci/build-candidate-image.sh \
+            "${{ matrix.arch }}" \
+            "${{ matrix.dockerfile }}" \
+            "${{ matrix.image_platform }}"
 
       - name: Extract builder output
         shell: bash
         env:
           EXTRACT_GENERATED: ${{ matrix.extract_generated }}
-        run: bash scripts/ci/extract-builder-output.sh "${{ matrix.builder_tag }}" "${{ matrix.extract_mode }}"
+        run: bash scripts/ci/extract-builder-output.sh build/ci-export "${{ matrix.extract_mode }}"
 
       - name: Package Release Artifacts (Linux ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
+        if: needs.prepare.outputs.build_packages == 'true'
         shell: bash
-        run: bash scripts/ci/build-linux-release.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}" "${{ matrix.openwrt_arches }}"
-
-      - name: Set up QEMU for smoke test
-        if: needs.prepare.outputs.is_release == 'true' && matrix.qemu_platforms != ''
-        shell: bash
-        run: docker run --privileged --rm tonistiigi/binfmt --install "${{ matrix.qemu_platforms }}"
-
-      - name: Smoke test artifact (Linux ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
-        timeout-minutes: 3
-        uses: ./.github/actions/smoke-linux-artifact
-        with:
-          artifact: SubConverter-Extended-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
-
-      - name: Smoke test APKs (OpenWrt ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
-        timeout-minutes: 3
-        uses: ./.github/actions/smoke-openwrt-apk
-        with:
-          artifacts: SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-*.apk
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+        run: bash scripts/package-linux-portable.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.arch }}"
 
       - name: Upload Artifact (Linux ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
-        uses: actions/upload-artifact@v7
+        if: needs.prepare.outputs.build_packages == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-${{ matrix.arch }}
           path: SubConverter-Extended-*.tar.gz
-
-      - name: Upload Artifact (OpenWrt ${{ matrix.arch }})
-        if: needs.prepare.outputs.is_release == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: openwrt-${{ matrix.arch }}
-          path: SubConverter-Extended-*-openwrt-*.apk
+          compression-level: 0
+          retention-days: 1
 
       - name: Clean release packaging files
-        if: needs.prepare.outputs.is_release == 'true'
+        if: needs.prepare.outputs.build_packages == 'true'
         shell: bash
-        run: rm -rf SubConverter-Extended SubConverter-Extended-*.tar.gz SubConverter-Extended-*.apk subconverter runtime-libs runtime-root libmihomo.so build/openwrt-apk
+        run: rm -rf SubConverter-Extended SubConverter-Extended-*.tar.gz subconverter subconverter-update runtime-libs runtime-root libmihomo.so
 
       - name: Check for file changes
         id: check_changes
         if: matrix.extract_generated == 'true'
         shell: bash
         run: |
-          if [ -n "$(git status --porcelain -- bridge/go.mod bridge/go.sum bridge/libmihomo.h src/parser/mihomo_schemes.h src/parser/param_compat.h include/httplib.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11)" ]; then
-            echo "changed=true" >> $GITHUB_OUTPUT
+          if [ -n "$(git status --porcelain -- scripts/ci/dependencies.lock.json bridge/go.mod bridge/go.sum bridge/libmihomo.h bridge/mihomo_capabilities.json bridge/proxy_validation_generated.go src/parser/mihomo_schemes.h src/parser/param_compat.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Commit and push generated files
-        if: steps.check_changes.outputs.changed == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+      - name: Verify frozen generated inputs outside dev
+        if: steps.check_changes.outputs.changed == 'true' && (github.ref != 'refs/heads/dev' || needs.prepare.outputs.mode == 'package')
         shell: bash
         run: |
+          git status --short -- scripts/ci/dependencies.lock.json bridge/go.mod bridge/go.sum bridge/libmihomo.h bridge/mihomo_capabilities.json bridge/proxy_validation_generated.go src/parser/mihomo_schemes.h src/parser/param_compat.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11
+          echo "::error::Frozen dependency/generated inputs are stale. Refresh on dev and sync the snapshot before building this ref."
+          exit 1
+
+      - name: Export built image archive (${{ matrix.arch }})
+        if: github.event_name != 'pull_request' && needs.prepare.outputs.mode != 'master'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docker-images
+          archive="subconverter-extended-${{ matrix.arch }}.tar.gz"
+          docker save "subconverter-extended:${{ matrix.arch }}-ci" | \
+            gzip -1 > "docker-images/$archive"
+          (
+            cd docker-images
+            sha256sum "$archive" > "$archive.sha256"
+          )
+
+      - name: Upload built image archive (${{ matrix.arch }})
+        if: github.event_name != 'pull_request' && needs.prepare.outputs.mode != 'master'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docker-image-${{ matrix.arch }}
+          path: docker-images/subconverter-extended-${{ matrix.arch }}.tar.gz*
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+      - name: Commit and push generated development files
+        if: steps.check_changes.outputs.changed == 'true' && needs.prepare.outputs.mode == 'dev' && github.ref == 'refs/heads/dev'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || github.token }}
+          SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
           BRANCH_NAME="dev"
-          echo "Dev branch build, pushing generated files to: $BRANCH_NAME"
+
+          push_git() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+          }
+          push_git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
+          remote_revision="$(git rev-parse "origin/$BRANCH_NAME")"
+          if [ "$remote_revision" != "$SOURCE_REVISION" ]; then
+            echo "::warning::dev advanced from $SOURCE_REVISION to $remote_revision; skipping stale generated-file writeback."
+            exit 0
+          fi
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add bridge/go.mod bridge/go.sum bridge/libmihomo.h src/parser/mihomo_schemes.h src/parser/param_compat.h include/httplib.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11
-          git commit -m "chore: update auto-generated files and header libraries from build [skip ci]"
+          git add scripts/ci/dependencies.lock.json bridge/go.mod bridge/go.sum bridge/libmihomo.h bridge/mihomo_capabilities.json bridge/proxy_validation_generated.go src/parser/mihomo_schemes.h src/parser/param_compat.h include/nlohmann/json.hpp include/inja.hpp include/jpcre2.hpp include/quickjspp.hpp include/libcron include/date include/toml.hpp include/toml11
+          git commit -m "chore: update generated development inputs after build [skip ci]"
+          push_git push origin "HEAD:refs/heads/$BRANCH_NAME"
 
-          git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
-          git rebase "origin/$BRANCH_NAME"
-          git push origin "HEAD:refs/heads/$BRANCH_NAME"
-
-      - name: Report generated file changes outside dev
-        if: steps.check_changes.outputs.changed == 'true' && github.event_name != 'pull_request' && github.ref != 'refs/heads/dev'
-        shell: bash
-        run: |
-          echo "::warning::Generated file changes were detected on ${GITHUB_REF}, but source updates are committed only to dev."
-
-      - name: Build and push final image
-        id: build_image
-        shell: bash
-        env:
-          BUILD_ARGS: ${{ steps.docker_args.outputs.args }}
-          IMAGE_TAGS: ${{ needs.prepare.outputs.tags }}
-        run: |
-          set -euo pipefail
-          args=()
-          while IFS= read -r arg; do
-            [ -n "$arg" ] && args+=(--build-arg "$arg")
-          done <<< "$BUILD_ARGS"
-          tags=()
-          while IFS= read -r tag; do
-            [ -n "$tag" ] && tags+=(--tag "$tag")
-          done <<< "$IMAGE_TAGS"
-          if [ "${#tags[@]}" -eq 0 ]; then
-            tags+=(--tag "subconverter-extended:${{ matrix.arch }}-ci")
-          fi
-          output=(--load)
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            output=(--push)
-          fi
-          metadata_file="build-metadata-${{ matrix.arch }}.json"
-          docker buildx build \
-            --file "${{ matrix.dockerfile }}" \
-            --platform "${{ matrix.image_platform }}" \
-            "${output[@]}" \
-            "${tags[@]}" \
-            "${args[@]}" \
-            --metadata-file "$metadata_file" \
-            .
-          digest="$(python3 - "$metadata_file" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1], "r", encoding="utf-8") as handle:
-              data = json.load(handle)
-          print(data.get("containerimage.digest", ""))
-          PY
-          )"
-          if [ -n "$digest" ]; then
-            echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Save image digest
-        if: needs.prepare.outputs.is_release == 'true' && github.event_name != 'pull_request'
-        shell: bash
-        run: |
-          mkdir -p docker-digests
-          printf '%s\n' "${{ steps.build_image.outputs.digest }}" > "docker-digests/${{ matrix.arch }}.txt"
-
-      - name: Upload image digest
-        if: needs.prepare.outputs.is_release == 'true' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: docker-digest-${{ matrix.arch }}
-          path: docker-digests/${{ matrix.arch }}.txt
-
-      - name: Smoke test image (${{ matrix.arch }})
-        if: github.event_name != 'pull_request' && needs.prepare.outputs.is_release == 'true'
-        timeout-minutes: 3
-        uses: ./.github/actions/smoke-docker-image
-        with:
-          image: ghcr.io/aethersailor/subconverter-extended@${{ steps.build_image.outputs.digest }}
-          platform: ${{ matrix.image_platform }}
-
-  build-windows-amd64:
-    name: "🪟 Windows Build (amd64)"
-    runs-on: windows-latest
+  build-openwrt:
+    name: OpenWrt musl packages (${{ matrix.arch }})
+    runs-on: ubuntu-latest
     needs: prepare
-    if: needs.prepare.outputs.is_release == 'true'
+    timeout-minutes: 90
+    if: needs.prepare.outputs.build_packages == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            openwrt_arches: x86_64
+          - arch: arm64
+            openwrt_arches: aarch64_generic,aarch64_cortex-a53,aarch64_cortex-a72,aarch64_cortex-a76
+          - arch: armv7
+            openwrt_arches: arm_cortex-a5_vfpv4,arm_cortex-a7_vfpv4,arm_cortex-a7_neon-vfpv4,arm_cortex-a8_vfpv3,arm_cortex-a9_neon,arm_cortex-a9_vfpv3-d16,arm_cortex-a15_neon-vfpv4
+          - arch: armv6
+            openwrt_arches: arm_arm1176jzf-s_vfp
+          - arch: armel
+            openwrt_arches: arm_cortex-a7,arm_cortex-a9,arm_arm926ej-s,arm_xscale
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+
+      - name: Download dependency snapshot
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          token: ${{ github.event_name == 'pull_request' && github.token || secrets.PAT_TOKEN }}
+          name: dependency-snapshot
+          path: dependency-snapshot
+
+      - name: Activate dependency snapshot
+        run: |
+          cp dependency-snapshot/dependencies.lock.json scripts/ci/dependencies.lock.json
+          python3 scripts/ci/dependency_snapshot.py emit --github-env "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        run: |
+          docker buildx create --name sce-builder --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      - name: Build and package OpenWrt APK and IPK files
+        shell: bash
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+          THREADS: "4"
+          REFRESH_GO_DEPS: "false"
+          REFRESH_HEADERS: "false"
+        run: |
+          bash scripts/ci/build-openwrt-release.sh "$VERSION" "${{ matrix.arch }}" "${{ matrix.openwrt_arches }}"
+
+      - name: Upload Artifact (OpenWrt ${{ matrix.arch }})
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: openwrt-${{ matrix.arch }}
+          compression-level: 0
+          retention-days: 1
+          path: |
+            SubConverter-Extended-*-openwrt-*.apk
+            SubConverter-Extended-*-openwrt-*.ipk
+
+  build-windows-amd64:
+    timeout-minutes: 90
+    name: "🪟 Windows Build (amd64)"
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    needs: prepare
+    if: needs.prepare.outputs.build_packages == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - name: Download dependency snapshot
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          go-version: stable
+          name: dependency-snapshot
+          path: dependency-snapshot
+
+      - name: Activate dependency snapshot
+        shell: pwsh
+        run: |
+          Copy-Item dependency-snapshot/dependencies.lock.json scripts/ci/dependencies.lock.json -Force
+          python scripts/ci/dependency_snapshot.py check
+          python scripts/ci/dependency_snapshot.py emit --github-env $env:GITHUB_ENV
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: bridge/go.mod
           cache-dependency-path: bridge/go.sum
 
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: UCRT64
           path-type: inherit
@@ -422,7 +515,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-curl
-            mingw-w64-ucrt-x86_64-yaml-cpp
+            mingw-w64-ucrt-x86_64-boost
             mingw-w64-ucrt-x86_64-pcre2
             mingw-w64-ucrt-x86_64-rapidjson
 
@@ -431,97 +524,284 @@ jobs:
         run: |
           THREADS=4 bash scripts/build-windows-amd64.sh \
             "${{ needs.prepare.outputs.version }}" \
-            "${{ needs.prepare.outputs.sha_short }}" \
+            "${{ needs.prepare.outputs.sha }}" \
             "${{ needs.prepare.outputs.build_date }}"
 
       - name: Package Release Artifact (Windows amd64)
         shell: pwsh
-        run: ./scripts/package-windows-portable.ps1 -Version "${{ needs.prepare.outputs.version }}"
-
-      - name: Smoke test artifact (Windows amd64)
-        timeout-minutes: 3
-        uses: ./.github/actions/smoke-windows-artifact
-        with:
-          artifact: SubConverter-Extended-${{ needs.prepare.outputs.version }}-windows-amd64.zip
+        run: ./scripts/package-windows-portable.ps1 -Version "${{ needs.prepare.outputs.version }}" -Revision "${{ needs.prepare.outputs.sha }}" -BuildDate "${{ needs.prepare.outputs.build_date }}"
 
       - name: Upload Artifact (Windows amd64)
-        uses: actions/upload-artifact@v7
+        if: needs.prepare.outputs.build_packages == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-amd64
           path: SubConverter-Extended-*.zip
+          compression-level: 0
+          retention-days: 1
 
   merge-manifest:
-    name: "🔗 Docker Manifest"
+    name: "🔗 Publish Version Docker Images"
     runs-on: ubuntu-latest
-    needs: [prepare, build-linux]
-    if: needs.prepare.outputs.is_release == 'true' && github.event_name != 'pull_request'
+    # Cleanup verifies that published tags keep their digests throughout the job.
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
+    needs: [prepare, build-linux, build-windows-amd64]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      (needs.prepare.outputs.mode == 'dev' || needs.prepare.outputs.mode == 'release') &&
+      needs.prepare.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-windows-amd64.result == 'success' || needs.prepare.outputs.mode == 'dev')
+    outputs:
+      dockerhub_digest: ${{ steps.published.outputs.dockerhub_digest }}
+      ghcr_digest: ${{ steps.published.outputs.ghcr_digest }}
     steps:
+      - name: Prevent stale development image promotion
+        if: needs.prepare.outputs.mode == 'dev'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        with:
+          script: |
+            const branch = context.ref.replace('refs/heads/', '');
+            const sourceSha = process.env.SOURCE_SHA;
+            const { data: branchData } = await github.rest.repos.getBranch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              branch,
+            });
+            const currentSha = branchData.commit.sha;
+
+            if (currentSha === sourceSha) {
+              core.info(`${sourceSha} is still the current head of ${branch}.`);
+              return;
+            }
+
+            const { data: currentCommit } = await github.rest.repos.getCommit({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref: currentSha,
+            });
+            const generatedCommitTitle =
+              'chore: update generated development inputs after build [skip ci]';
+            const isExpectedGeneratedChild =
+              branch === 'dev' &&
+              currentCommit.parents.length === 1 &&
+              currentCommit.parents[0].sha === sourceSha &&
+              currentCommit.commit.message.split('\n', 1)[0] === generatedCommitTitle &&
+              currentCommit.committer?.login === 'github-actions[bot]';
+
+            if (isExpectedGeneratedChild) {
+              core.info(
+                `${currentSha} is the expected generated child of ${sourceSha}; ` +
+                'promotion remains valid.'
+              );
+              return;
+            }
+
+            core.setFailed(
+              `Refusing to promote stale image for ${sourceSha}; ` +
+              `${branch} now points to ${currentSha}.`
+            );
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GHCR
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download image digests
-        uses: actions/download-artifact@v8
+      - name: Download built image archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: digests
-          pattern: docker-digest-*
+          path: images
+          pattern: docker-image-*
           merge-multiple: true
 
-      - name: Create and push manifest list
+      - name: Load and verify built image archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.prepare.outputs.mode }}" = "dev" ]; then
+            ARCHES=(amd64)
+          else
+            ARCHES=(amd64 arm64 armv7)
+          fi
+          for arch in "${ARCHES[@]}"; do
+            archive="subconverter-extended-${arch}.tar.gz"
+            test -s "images/$archive"
+            test -s "images/$archive.sha256"
+            (
+              cd images
+              sha256sum -c "$archive.sha256"
+            )
+            gzip -dc "images/$archive" | docker load
+            image="subconverter-extended:${arch}-ci"
+            case "$arch" in
+              amd64) expected_platform="linux/amd64" ;;
+              arm64) expected_platform="linux/arm64" ;;
+              armv7) expected_platform="linux/arm/v7" ;;
+              *) echo "::error::Unsupported image archive architecture: $arch"; exit 1 ;;
+            esac
+            actual_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}' "$image")"
+            test "$actual_platform" = "$expected_platform"
+            test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "${{ needs.prepare.outputs.sha }}"
+            test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image")" = "${{ needs.prepare.outputs.version }}"
+            test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.created" }}' "$image")" = "${{ needs.prepare.outputs.build_date }}"
+          done
+
+      - name: Checkout release helpers
+        if: needs.prepare.outputs.mode == 'release'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Re-verify formal tag identity
+        if: needs.prepare.outputs.mode == 'release'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          remote_tag_commit="$(git ls-remote \
+            "https://github.com/$GITHUB_REPOSITORY.git" \
+            "refs/tags/$VERSION^{}" | awk '{print $1}')"
+          if [ "$remote_tag_commit" != "${{ needs.prepare.outputs.sha }}" ]; then
+            echo "::error::Remote annotated tag $VERSION no longer peels to the approved source SHA."
+            exit 1
+          fi
+
+      - name: Push built candidates and publish manifests
+        id: promotion
         shell: bash
         run: |
           set -euo pipefail
 
-          for arch in amd64 arm64 armv7; do
-            test -s "digests/${arch}.txt"
-          done
-
-          AMD64_DIGEST="$(cat digests/amd64.txt)"
-          ARM64_DIGEST="$(cat digests/arm64.txt)"
-          ARMV7_DIGEST="$(cat digests/armv7.txt)"
+          if [ "${{ needs.prepare.outputs.mode }}" = "dev" ]; then
+            ARCHES=(amd64)
+          else
+            ARCHES=(amd64 arm64 armv7)
+          fi
           TAGS="${{ needs.prepare.outputs.tags }}"
           IMAGE_NAMES=(
             "aethersailor/subconverter-extended"
             "ghcr.io/aethersailor/subconverter-extended"
           )
 
+          resolve_digest() {
+            local reference="$1"
+            local output
+            local digest
+            for attempt in 1 2 3 4 5 6; do
+              if output="$(docker buildx imagetools inspect "$reference" 2>/dev/null)"; then
+                digest="$(awk '$1 == "Digest:" {print $2; exit}' <<< "$output")"
+                if [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                  printf '%s\n' "$digest"
+                  return 0
+                fi
+              fi
+              if [ "$attempt" -lt 6 ]; then
+                sleep 5
+              fi
+            done
+            echo "::error::Could not resolve candidate digest for $reference." >&2
+            return 1
+          }
+
+          arch_digests=()
+          for arch in "${ARCHES[@]}"; do
+            candidate="ci-${{ needs.prepare.outputs.version }}-${arch}"
+            if [ "${{ needs.prepare.outputs.mode }}" = "release" ]; then
+              candidate="ci-${{ needs.prepare.outputs.version }}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
+            fi
+            local_image="subconverter-extended:${arch}-ci"
+            dockerhub_candidate="aethersailor/subconverter-extended:${candidate}"
+            ghcr_candidate="ghcr.io/aethersailor/subconverter-extended:${candidate}"
+            docker tag "$local_image" "$dockerhub_candidate"
+            docker tag "$local_image" "$ghcr_candidate"
+            docker push "$dockerhub_candidate"
+            docker push "$ghcr_candidate"
+            dockerhub_candidate_digest="$(resolve_digest "$dockerhub_candidate")"
+            ghcr_candidate_digest="$(resolve_digest "$ghcr_candidate")"
+            if [ "$dockerhub_candidate_digest" != "$ghcr_candidate_digest" ]; then
+              echo "::error::Candidate digest differs across registries for $arch."
+              exit 1
+            fi
+            arch_digests+=("$dockerhub_candidate_digest")
+          done
+
+          if [ "${{ needs.prepare.outputs.mode }}" = release ]; then
+            VERSION="${{ needs.prepare.outputs.version }}"
+            index_tag="ci-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-index"
+            expected=""
+            missing=()
+            for image in "${IMAGE_NAMES[@]}"; do
+              sources=()
+              for digest in "${arch_digests[@]}"; do sources+=("$image@$digest"); done
+              docker buildx imagetools create -t "$image:$index_tag" "${sources[@]}"
+              digest="$(resolve_digest "$image:$index_tag")"
+              if [ -n "$expected" ] && [ "$expected" != "$digest" ]; then
+                echo "::error::Candidate index digests differ across registries."
+                exit 1
+              fi
+              expected="$digest"
+              current="$(bash scripts/ci/registry-tag-digest.sh "$image" "$VERSION")"
+              if [ "$current" = absent ]; then
+                missing+=("$image")
+              elif (( GITHUB_RUN_ATTEMPT == 1 )) || [ "$current" != "$expected" ]; then
+                echo "::error::$image:$VERSION already exists with an unapproved publication identity."
+                exit 1
+              fi
+            done
+            for image in "${missing[@]}"; do
+              docker buildx imagetools create -t "$image:$VERSION" "$image@$expected"
+            done
+            echo "release_digest=$expected" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           for IMAGE_NAME in "${IMAGE_NAMES[@]}"; do
+            SOURCES=()
+            for arch in "${ARCHES[@]}"; do
+              candidate="ci-${{ needs.prepare.outputs.version }}-${arch}"
+              SOURCES+=("${IMAGE_NAME}:${candidate}")
+            done
             for TAG in $TAGS; do
               if [[ "$TAG" == "$IMAGE_NAME:"* ]]; then
-                docker buildx imagetools create \
-                  -t "$TAG" \
-                  "${IMAGE_NAME}@${AMD64_DIGEST}" \
-                  "${IMAGE_NAME}@${ARM64_DIGEST}" \
-                  "${IMAGE_NAME}@${ARMV7_DIGEST}"
+                echo "Promoting ${SOURCES[*]} to $TAG"
+                docker buildx imagetools create -t "$TAG" "${SOURCES[@]}"
               fi
             done
           done
 
       - name: Verify manifest platforms
+        id: published
         shell: bash
         run: |
           set -euo pipefail
 
+          if [ "${{ needs.prepare.outputs.mode }}" = "dev" ]; then
+            PLATFORMS=("linux/amd64")
+          else
+            PLATFORMS=("linux/amd64" "linux/arm64" "linux/arm/v7")
+          fi
           TAGS="${{ needs.prepare.outputs.tags }}"
+          DOCKERHUB_DIGEST=""
+          GHCR_DIGEST=""
           for TAG in $TAGS; do
-            if [[ "$TAG" != ghcr.io/* ]]; then
-              echo "Skipping Docker Hub platform inspection for $TAG to avoid pull rate limits."
-              echo "The manifest push step above already covered Docker Hub publication."
-              continue
-            fi
-
             echo "Inspecting $TAG"
             for attempt in $(seq 1 6); do
               if docker buildx imagetools inspect "$TAG" > manifest.txt; then
@@ -535,65 +815,107 @@ jobs:
             done
 
             cat manifest.txt
-            for PLATFORM in "linux/amd64" "linux/arm64" "linux/arm/v7"; do
+            digest="$(awk '$1 == "Digest:" {print $2; exit}' manifest.txt)"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not resolve the manifest digest for $TAG."
+              exit 1
+            fi
+            if [ "${{ needs.prepare.outputs.mode }}" = release ]; then
+              test "$digest" = "${{ steps.promotion.outputs.release_digest }}"
+            fi
+            if [[ "$TAG" == ghcr.io/* ]]; then
+              GHCR_DIGEST="$digest"
+              echo "ghcr_digest=$digest" >> "$GITHUB_OUTPUT"
+            else
+              DOCKERHUB_DIGEST="$digest"
+              echo "dockerhub_digest=$digest" >> "$GITHUB_OUTPUT"
+            fi
+
+            for PLATFORM in "${PLATFORMS[@]}"; do
               if ! grep -Eq "Platform:[[:space:]]+${PLATFORM}$" manifest.txt; then
                 echo "Missing platform ${PLATFORM} in ${TAG}"
                 exit 1
               fi
+              docker pull --platform "$PLATFORM" "$TAG"
+              actual_revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$TAG")"
+              actual_version="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$TAG")"
+              test "$actual_revision" = "${{ needs.prepare.outputs.sha }}"
+              test "$actual_version" = "${{ needs.prepare.outputs.version }}"
             done
           done
+          test -n "$DOCKERHUB_DIGEST"
+          test -n "$GHCR_DIGEST"
+          if [ "$DOCKERHUB_DIGEST" != "$GHCR_DIGEST" ]; then
+            echo "::error::Docker Hub and GHCR manifest digests differ."
+            exit 1
+          fi
 
   create-release:
     name: "🚀 Release Artifacts"
+    outputs:
+      manifest_sha256: ${{ steps.manifest.outputs.sha256 }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     runs-on: ubuntu-latest
-    needs: [prepare, build-linux, build-windows-amd64, merge-manifest]
-    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.overwrite_existing_release == true)
+    needs: [prepare, build-linux, build-openwrt, build-windows-amd64, merge-manifest]
+    if: >-
+      always() &&
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/') &&
+      needs.prepare.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-openwrt.result == 'success' &&
+      needs.build-windows-amd64.result == 'success' &&
+      needs.merge-manifest.result == 'success' &&
+      needs.prepare.outputs.is_release == 'true'
     permissions:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           fetch-depth: 0
 
       - name: Prepare Release Notes Context
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          OVERWRITE_EXISTING_RELEASE: ${{ inputs.overwrite_existing_release }}
         run: |
           set -euo pipefail
 
           git fetch --tags --force origin
 
           CURRENT_TAG="$RELEASE_VERSION"
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${OVERWRITE_EXISTING_RELEASE}" = "true" ]; then
-            CURRENT_COMMIT="$(git rev-parse HEAD)"
-            TAG_COMMIT="$(git rev-list -n 1 "$CURRENT_TAG")"
-            PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${TAG_COMMIT}^" 2>/dev/null || true)"
-          else
-            CURRENT_COMMIT="$(git rev-list -n 1 "$CURRENT_TAG")"
-            PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${CURRENT_COMMIT}^" 2>/dev/null || true)"
+          CURRENT_COMMIT="$(git rev-list -n 1 "$CURRENT_TAG")"
+          test "$CURRENT_COMMIT" = "${{ needs.prepare.outputs.sha }}"
+          REMOTE_COMMIT="$(git ls-remote origin "refs/tags/$CURRENT_TAG^{}" | awk '{print $1}')"
+          test "$REMOTE_COMMIT" = "$CURRENT_COMMIT"
+          PREVIOUS_TAG="$(gh api \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/latest" \
+            --jq '.tag_name')"
+          if [ -z "$PREVIOUS_TAG" ]; then
+            echo "::error::Latest published GitHub Release returned an empty tag."
+            exit 1
           fi
-          EMPTY_TREE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
-          if [ -n "$PREVIOUS_TAG" ]; then
-            RANGE_LABEL="$PREVIOUS_TAG..$CURRENT_COMMIT"
-            git log --pretty=format:'- %h %s' "$PREVIOUS_TAG..$CURRENT_COMMIT" > commits.md
-            git diff --name-only "$PREVIOUS_TAG" "$CURRENT_COMMIT" > changed-files.md
-            git diff --stat "$PREVIOUS_TAG" "$CURRENT_COMMIT" > diffstat.md
-          else
-            RANGE_LABEL="$CURRENT_COMMIT"
-            git log --pretty=format:'- %h %s' "$CURRENT_COMMIT" > commits.md
-            git diff --name-only "$EMPTY_TREE" "$CURRENT_COMMIT^{tree}" > changed-files.md
-            git diff --stat "$EMPTY_TREE" "$CURRENT_COMMIT^{tree}" > diffstat.md
+          if ! [[ "$PREVIOUS_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Latest published Release tag is not canonical SemVer: $PREVIOUS_TAG"
+            exit 1
           fi
+          if ! git merge-base --is-ancestor "$PREVIOUS_TAG" "$CURRENT_COMMIT"; then
+            echo "::error::Latest published Release $PREVIOUS_TAG is not an ancestor of $CURRENT_TAG."
+            exit 1
+          fi
+          RANGE_LABEL="$PREVIOUS_TAG..$CURRENT_COMMIT"
+          git log --pretty=format:'- %h %s' "$PREVIOUS_TAG..$CURRENT_COMMIT" > commits.md
+          git diff --name-only "$PREVIOUS_TAG" "$CURRENT_COMMIT" > changed-files.md
+          git diff --stat "$PREVIOUS_TAG" "$CURRENT_COMMIT" > diffstat.md
 
           {
             echo "# Release Context"
             echo
             echo "Current tag: $CURRENT_TAG"
             echo "Current commit: $CURRENT_COMMIT"
-            echo "Previous tag: ${PREVIOUS_TAG:-none}"
+            echo "Previous tag: $PREVIOUS_TAG"
             echo "Range: $RANGE_LABEL"
             echo
             echo "## Commits"
@@ -642,7 +964,7 @@ jobs:
 
       - name: Set up Node.js
         if: steps.copilot_token.outputs.available == 'true'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
 
       - name: Generate Bilingual Release Notes with Copilot
         if: steps.copilot_token.outputs.available == 'true'
@@ -652,7 +974,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          npm install -g @github/copilot
+          npm install -g @github/copilot@1.0.70
 
           PROMPT="$(cat <<'EOF'
           You are writing release notes for SubConverter-Extended.
@@ -690,7 +1012,7 @@ jobs:
 
           $(cat release-context.md)"
 
-          copilot -p "$PROMPT" --no-ask-user > release-notes.ai.md
+          copilot -p "$PROMPT" --no-ask-user --silent > release-notes.ai.md
           grep -q '[[:alnum:]]' release-notes.ai.md
 
       - name: Assemble Release Notes
@@ -718,6 +1040,13 @@ jobs:
           - `linux/arm64`
           - `linux/arm/v7`
 
+          ## Portable updates / 便携版更新
+
+          - Existing v1.16.2 installations can use the usual update command or automatic updates. Keep the original directory and its adjacent `.update` directory together. No file migration is needed.
+          - 已安装 v1.16.2 的用户可照常使用原更新命令或自动更新。保留原安装目录及其旁边的 `.update` 目录，无需迁移文件。
+          - On v1.16.1 or earlier, use the updater in your own installation. Do not use an external v1.16.2 updater with `--root` to install this release.
+          - 仍在使用 v1.16.1 或更早版本时，请使用原安装目录内的更新器。请勿借用 v1.16.2 的外置更新器通过 `--root` 安装此版本。
+
           ## Downloads
 
           ### Linux (portable, glibc runtime bundled)
@@ -729,26 +1058,20 @@ jobs:
           - **amd64**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-windows-amd64.zip`
 
           ### OpenWrt 25.12+ APK (unsigned)
-          Install with `apk add --allow-untrusted ./<package>.apk`. Choose the APK whose OpenWrt architecture suffix matches `apk print-arch`.
+          Choose the package architecture from `/etc/apk/arch` (APK) or `opkg print-architecture` (IPK).
+          Install an APK using the persistent cache as described in README.OpenWrt. Install or upgrade an IPK with `opkg install ./<package>.ipk`; IPK automatic updates are unavailable.
           User configuration is created at `/etc/subconverter/pref.toml` on first start and is not overwritten by upgrades.
           - **x86_64**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-x86_64.apk`
-          - **aarch64**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-aarch64_generic.apk`, `...-aarch64_cortex-a53.apk`, `...-aarch64_cortex-a72.apk`
-          - **armv7**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-arm_cortex-*.apk`
+          - **aarch64**: `SubConverter-Extended-${{ needs.prepare.outputs.version }}-openwrt-aarch64_generic.apk`, `...-aarch64_cortex-a53.apk`, `...-aarch64_cortex-a72.apk`, `...-aarch64_cortex-a76.apk`
+          - **ARM**: separate hardware- and software-float packages cover the supported ARMv5, ARMv6 and ARMv7 package architectures.
+          - Matching `.ipk` assets are supplied for all 17 supported OpenWrt package architectures.
 
           ### Checksums
           - `SHA256SUMS`
           EOF
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.overwrite_existing_release }}" = "true" ]; then
-            {
-              echo
-              echo "<!-- rebuilt-from: $(git rev-parse HEAD) -->"
-              echo "<!-- rebuilt-at: $(date -u +%Y-%m-%dT%H:%M:%SZ) -->"
-            } >> release-notes.md
-          fi
-
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           pattern: '*'
@@ -758,20 +1081,289 @@ jobs:
         run: |
           set -euo pipefail
 
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) -print | sort | while read -r file; do
+          find artifacts -type f \( -name 'SubConverter-Extended-*.tar.gz' -o -name 'SubConverter-Extended-*.zip' -o -name 'SubConverter-Extended-*.apk' -o -name 'SubConverter-Extended-*.ipk' \) -print | sort | while read -r file; do
             sha256sum "$file" | sed 's#  artifacts/[^/]*/#  #'
           done > SHA256SUMS
 
           cat SHA256SUMS
+          duplicate_names="$(find artifacts -type f \( -name 'SubConverter-Extended-*.tar.gz' -o -name 'SubConverter-Extended-*.zip' -o -name 'SubConverter-Extended-*.apk' -o -name 'SubConverter-Extended-*.ipk' \) -printf '%f\n' | sort | uniq -d)"
+          if [ -n "$duplicate_names" ]; then
+            echo "::error::Duplicate release asset names: $duplicate_names"
+            exit 1
+          fi
+          mkdir release-assets
+          find artifacts -type f \( -name 'SubConverter-Extended-*.tar.gz' -o -name 'SubConverter-Extended-*.zip' -o -name 'SubConverter-Extended-*.apk' -o -name 'SubConverter-Extended-*.ipk' \) \
+            -exec cp '{}' release-assets/ \;
+          cp SHA256SUMS release-assets/SHA256SUMS
 
-      - name: Create Release
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3
+      - name: Generate release manifest
+        id: manifest
+        shell: bash
+        run: |
+          python3 scripts/ci/release_manifest.py build \
+            --root release-assets \
+            --output release-assets/RELEASE-MANIFEST.json \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --revision "${{ needs.prepare.outputs.sha }}" \
+            --build-date "${{ needs.prepare.outputs.build_date }}" \
+            --dockerhub-digest "${{ needs.merge-manifest.outputs.dockerhub_digest }}" \
+            --ghcr-digest "${{ needs.merge-manifest.outputs.ghcr_digest }}"
+          python3 scripts/ci/release_manifest.py verify \
+            --root release-assets \
+            --manifest release-assets/RELEASE-MANIFEST.json
+          echo "sha256=$(sha256sum release-assets/RELEASE-MANIFEST.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Create or complete this run's draft Release
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REVISION: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/create-release-draft.sh
+
+  finalize-release:
+    name: "🔒 Freeze Release and Advance latest"
+    runs-on: ubuntu-latest
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
+    needs: [prepare, merge-manifest, create-release]
+    if: >-
+      always() &&
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/') &&
+      needs.prepare.result == 'success' &&
+      needs.merge-manifest.result == 'success' &&
+      needs.create-release.result == 'success' &&
+      needs.prepare.outputs.is_release == 'true'
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout the tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
-          tag_name: ${{ needs.prepare.outputs.version }}
-          files: |
-            artifacts/linux-*/*.tar.gz
-            artifacts/openwrt-*/*.apk
-            artifacts/windows-*/*.zip
-            SHA256SUMS
-          body_path: release-notes.md
-          overwrite_files: true
+          fetch-depth: 0
+
+      - name: Re-verify release assets and tag identity
+        id: assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REVISION: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$(git rev-list -n 1 "$VERSION")" = "$REVISION"
+          test "$(git ls-remote origin "refs/tags/$VERSION^{}" | awk '{print $1}')" = "$REVISION"
+          release="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft,isPrerelease,tagName)"
+          test "$(jq -r .databaseId <<< "$release")" = "${{ needs.create-release.outputs.release_id }}"
+          test "$(jq -r .tagName <<< "$release")" = "$VERSION"
+          test "$(jq -r .isPrerelease <<< "$release")" = false
+          is_draft="$(jq -r .isDraft <<< "$release")"
+          [[ "$is_draft" == true || ( "$is_draft" == false && "$GITHUB_RUN_ATTEMPT" -gt 1 ) ]]
+          echo "is_draft=$is_draft" >> "$GITHUB_OUTPUT"
+
+          mkdir verified-assets
+          gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --dir verified-assets
+          echo "${{ needs.create-release.outputs.manifest_sha256 }}  verified-assets/RELEASE-MANIFEST.json" | sha256sum -c -
+          python3 scripts/ci/release_manifest.py verify \
+            --root verified-assets \
+            --manifest verified-assets/RELEASE-MANIFEST.json
+
+          python3 - "$REVISION" "${{ needs.merge-manifest.outputs.dockerhub_digest }}" "${{ needs.merge-manifest.outputs.ghcr_digest }}" <<'PY'
+          import json
+          import sys
+
+          revision, dockerhub_digest, ghcr_digest = sys.argv[1:]
+          manifest = json.load(open("verified-assets/RELEASE-MANIFEST.json", encoding="utf-8"))
+          if manifest["revision"] != revision:
+              raise SystemExit("release manifest revision changed")
+          if manifest["images"]["dockerhub"]["digest"] != dockerhub_digest:
+              raise SystemExit("Docker Hub digest changed")
+          if manifest["images"]["ghcr"]["digest"] != ghcr_digest:
+              raise SystemExit("GHCR digest changed")
+          PY
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Re-verify published version digests
+        id: version_images
+        shell: bash
+        run: |
+          set -euo pipefail
+          inspect_digest() {
+            docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" && digest == "" {digest = $2} END {if (digest == "") exit 1; print digest}'
+          }
+          test "$(inspect_digest "aethersailor/subconverter-extended:${{ needs.prepare.outputs.version }}")" = "${{ needs.merge-manifest.outputs.dockerhub_digest }}"
+          test "$(inspect_digest "ghcr.io/aethersailor/subconverter-extended:${{ needs.prepare.outputs.version }}")" = "${{ needs.merge-manifest.outputs.ghcr_digest }}"
+          for image in aethersailor/subconverter-extended ghcr.io/aethersailor/subconverter-extended; do
+            previous="${{ needs.prepare.outputs.previous_dockerhub }}"
+            if [[ "$image" == ghcr.io/* ]]; then previous="${{ needs.prepare.outputs.previous_ghcr }}"; fi
+            current="$(inspect_digest "$image:latest")"
+            if [[ "$current" != "$previous" && "$current" != "${{ needs.merge-manifest.outputs.dockerhub_digest }}" ]]; then
+              echo "::error::$image:latest has advanced since this release was prepared."
+              exit 1
+            fi
+          done
+
+      - name: Publish GitHub Release
+        if: steps.assets.outputs.is_draft == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
+          test "$(gh release view "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json isDraft \
+            --jq '.isDraft')" = "false"
+
+      - name: Advance latest only after full release verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          inspect_digest() {
+            docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" && digest == "" {digest = $2} END {if (digest == "") exit 1; print digest}'
+          }
+          images=(aethersailor/subconverter-extended ghcr.io/aethersailor/subconverter-extended)
+          previous=("${{ needs.prepare.outputs.previous_dockerhub }}" "${{ needs.prepare.outputs.previous_ghcr }}")
+          desired="${{ needs.merge-manifest.outputs.dockerhub_digest }}"
+          rollback_latest() {
+            for i in "${!images[@]}"; do
+              image="${images[i]}"
+              if [[ "${previous[i]}" != "$desired" && "$(inspect_digest "$image:latest")" == "$desired" ]]; then
+                docker buildx imagetools create -t "$image:latest" "$image@${previous[i]}" || true
+              fi
+            done
+          }
+          for i in "${!images[@]}"; do
+            image="${images[i]}"
+            if ! current="$(inspect_digest "$image:latest")"; then
+              rollback_latest
+              exit 1
+            fi
+            if [[ "$current" == "$desired" ]]; then continue; fi
+            if [[ "$current" != "${previous[i]}" ]]; then
+              echo "::error::$image:latest changed independently."
+              rollback_latest
+              exit 1
+            fi
+            if ! docker buildx imagetools create -t "$image:latest" "$image@$desired"; then
+              rollback_latest
+              exit 1
+            fi
+          done
+          for image in "${images[@]}"; do
+            if [[ "$(inspect_digest "$image:latest")" != "$desired" ]]; then
+              rollback_latest
+              exit 1
+            fi
+          done
+
+  verify-release-complete:
+    name: "✅ Verify Formal Release Completion"
+    runs-on: ubuntu-latest
+    needs: [prepare, build-linux, build-openwrt, build-windows-amd64, merge-manifest, create-release, finalize-release]
+    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/')
+    steps:
+      - name: Require every formal release stage
+        shell: bash
+        env:
+          RELEASE_MODE: ${{ needs.prepare.outputs.mode }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          LINUX_RESULT: ${{ needs.build-linux.result }}
+          WINDOWS_RESULT: ${{ needs.build-windows-amd64.result }}
+          MANIFEST_RESULT: ${{ needs.merge-manifest.result }}
+          RELEASE_RESULT: ${{ needs.create-release.result }}
+          FINALIZE_RESULT: ${{ needs.finalize-release.result }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_MODE" = "release"
+          test "$IS_RELEASE" = "true"
+          for stage in \
+            "prepare=$PREPARE_RESULT" \
+            "linux=$LINUX_RESULT" \
+            "windows=$WINDOWS_RESULT" \
+            "manifest=$MANIFEST_RESULT" \
+            "release=$RELEASE_RESULT" \
+            "finalize=$FINALIZE_RESULT"; do
+            if [ "${stage#*=}" != "success" ]; then
+              echo "::error::Formal release stage did not succeed: $stage"
+              exit 1
+            fi
+          done
+
+  cleanup-transient-images:
+    name: "🧹 Clean Temporary Container Data"
+    runs-on: ubuntu-latest
+    needs: [prepare, merge-manifest, verify-release-complete]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.mode == 'dev' || needs.prepare.outputs.mode == 'release')
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: container-registry-cleanup
+      queue: max
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Remove this run's temporary and unreachable container data
+        id: cleanup
+        continue-on-error: ${{ needs.prepare.outputs.mode == 'release' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "dev" ]; then
+            selector=(--current-tag "ci-${VERSION}-amd64")
+          else
+            selector=(--current-prefix "ci-${VERSION}-${GITHUB_RUN_ID}-")
+          fi
+          python3 scripts/ci/cleanup_container_registry.py \
+            --prune-orphans \
+            --apply \
+            "${selector[@]}"
+
+      - name: Report non-blocking release cleanup failure
+        if: steps.cleanup.outcome == 'failure' && needs.prepare.outputs.mode == 'release'
+        shell: bash
+        run: |
+          echo "::warning::Temporary container cleanup failed. Run the 'Clean Up Temporary Registry Images' workflow to retry."

@@ -1,35 +1,47 @@
+#include <cerrno>
+#include <climits>
 #include <csignal>
+#include <cstdio>
+#include <cstdint>
+#include <fcntl.h>
+#include <filesystem>
 #include <iostream>
+#include <rapidjson/stringbuffer.h>
 #include <string>
 #include <unistd.h>
 
 #include <dirent.h>
 #include <sys/types.h>
 
+#include "config/preference_file.h"
 #include "config/ruleset.h"
+#include "handler/curl_handle_pool.h"
 #include "handler/dashboard_auth.h"
+#include "handler/conversion_service.h"
 #include "handler/dashboard_page.h"
 #include "handler/inspect_page.h"
 #include "handler/interfaces.h"
+#include "handler/multithread.h"
 #include "handler/settings.h"
+#include "handler/settings_view.h"
 #include "handler/statistics.h"
 #include "handler/version_page.h"
 #include "handler/webget.h"
+#include "runtime/runtime_coordinator.h"
 #include "script/cron.h"
 #include "server/socket.h"
 #include "server/webserver.h"
 #include "utils/defer.h"
-#include "utils/file_extra.h"
+#include "utils/file.h"
 #include "utils/logger.h"
-#include "utils/network.h"
 #include "utils/rapidjson_extra.h"
+#include "utils/resource_control.h"
 #include "utils/system.h"
-#include "utils/urlencode.h"
 #include "version.h"
 
-// #include "vfs.h"
 
 WebServer webServer;
+static volatile std::sig_atomic_t pendingShutdownSignal = 0;
 
 #ifndef _WIN32
 void SetConsoleTitle(const std::string &title) {
@@ -40,27 +52,67 @@ void SetConsoleTitle(const std::string &title) {
 #endif // _WIN32
 
 void setcd(std::string &file) {
+#ifdef _WIN32
+  // argv paths use the native ANSI code page. Normalize only these paths;
+  // configuration and request paths already follow std::filesystem's encoding.
+  if (file.empty() || file.size() > INT_MAX)
+    return;
+  const int size = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, file.data(),
+                                     static_cast<int>(file.size()), nullptr, 0);
+  if (size == 0)
+    return;
+  std::wstring native_file(static_cast<std::size_t>(size), L'\0');
+  if (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, file.data(),
+                          static_cast<int>(file.size()), native_file.data(),
+                          size) == 0)
+    return;
+  std::error_code error;
+  const std::filesystem::path absolute =
+      std::filesystem::absolute(std::filesystem::path(native_file), error);
+  if (error)
+    return;
+  std::filesystem::current_path(absolute.parent_path(), error);
+  file = error ? absolute.string() : absolute.filename().string();
+#else
   char szTemp[4096] = {}, filename[256] = {};
   std::string path;
-#ifdef _WIN32
-  char *pname = NULL;
-  DWORD retVal = GetFullPathName(file.data(), 1023, szTemp, &pname);
-  if (!retVal)
+  if (realpath(file.data(), szTemp) == nullptr)
     return;
-  strcpy(filename, pname);
-  strrchr(szTemp, '\\')[1] = '\0';
-#else
-  char *ret = realpath(file.data(), szTemp);
-  if (ret == nullptr)
-    return;
-  ret = strcpy(filename, strrchr(szTemp, '/') + 1);
-  if (ret == nullptr)
-    return;
+  strcpy(filename, strrchr(szTemp, '/') + 1);
   strrchr(szTemp, '/')[1] = '\0';
-#endif // _WIN32
   file.assign(filename);
   path.assign(szTemp);
   chdir(path.data());
+#endif // _WIN32
+}
+
+struct LogRedirectResult {
+  bool success = false;
+  const char *stage = "open";
+  int error_number = 0;
+};
+
+LogRedirectResult redirectStderrToAppendFile(const char *path) {
+  std::fflush(stderr);
+  int flags = O_WRONLY | O_CREAT | O_APPEND;
+#ifdef _WIN32
+  // Preserve the text-mode line endings of the previous freopen("a") path.
+  flags |= O_TEXT;
+#endif
+  const int file_descriptor = open(path, flags, 0644);
+  if (file_descriptor < 0)
+    return {false, "open", errno};
+  if (file_descriptor != STDERR_FILENO &&
+      dup2(file_descriptor, STDERR_FILENO) < 0) {
+    const int error_number = errno;
+    close(file_descriptor);
+    return {false, "dup2", error_number};
+  }
+  if (file_descriptor != STDERR_FILENO)
+    close(file_descriptor);
+  clearerr(stderr);
+  std::cerr.clear();
+  return {true, "none", 0};
 }
 
 void chkArg(int argc, char *argv[]) {
@@ -77,18 +129,48 @@ void chkArg(int argc, char *argv[]) {
       if (i < argc - 1)
         global.generateProfiles.assign(argv[++i]);
     } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--log") == 0) {
-      if (i < argc - 1)
-        if (freopen(argv[++i], "a", stderr) == nullptr)
-          std::cerr << "无法将输出重定向到日志文件。\n";
+      if (i < argc - 1) {
+        const char *log_path = argv[++i];
+        // --log is an explicit local-operator destination, not a path derived
+        // from an HTTP request. Arbitrary absolute paths are part of the CLI
+        // contract and are opened without invoking a shell.
+        const LogRedirectResult result = redirectStderrToAppendFile(log_path);
+        if (result.success) {
+          writeLog(LOG_LEVEL_INFO,
+                   "LOG_REDIRECT_ACTIVE mode=append rotation=external");
+        } else {
+          writeLog(LOG_LEVEL_ERROR,
+                   "LOG_REDIRECT_FAILED stage=" + std::string(result.stage) +
+                       " errno=" + std::to_string(result.error_number) +
+                       " action=continue-with-stderr");
+        }
+      } else {
+        writeLog(LOG_LEVEL_ERROR,
+                 "LOG_REDIRECT_FAILED reason=missing-path "
+                 "action=continue-with-stderr");
+      }
     }
   }
 }
 
+const char *shutdownSignalName(std::sig_atomic_t signal) {
+  switch (signal) {
+#ifndef _WIN32
+  case SIGHUP:
+    return "SIGHUP";
+  case SIGQUIT:
+    return "SIGQUIT";
+#endif
+  case SIGTERM:
+    return "SIGTERM";
+  case SIGINT:
+    return "SIGINT";
+  default:
+    return "UNKNOWN";
+  }
+}
+
 void signal_handler(int sig) {
-  // std::cerr<<"Interrupt signal "<<sig<<" received. Exiting gracefully...\n";
-  writeLog(0,
-           "收到中断信号 " + std::to_string(sig) + "，正在退出...",
-           LOG_LEVEL_FATAL);
   switch (sig) {
 #ifndef _WIN32
   case SIGHUP:
@@ -96,49 +178,140 @@ void signal_handler(int sig) {
 #endif // _WIN32
   case SIGTERM:
   case SIGINT:
-    webServer.stop_web_server();
+    pendingShutdownSignal = sig;
     break;
   }
 }
 
+// Portable validation starts a short-lived copy with isolated preferences.
+// It must not run scheduled jobs or count as a real service startup.
+static bool validatingPortableUpdate() {
+  static const bool validating = getEnv("SUBCONVERTER_UPDATE_VALIDATION") == "1";
+  return validating;
+}
+
 void cron_tick_caller() {
-  if (global.enableCron)
+  const std::sig_atomic_t signal = pendingShutdownSignal;
+  if (signal != 0) {
+    pendingShutdownSignal = 0;
+    writeLog(LOG_LEVEL_INFO,
+             "SHUTDOWN_REQUESTED signal=" +
+                 std::string(shutdownSignalName(signal)) +
+                 " signal_code=" + std::to_string(signal) +
+                 " action=graceful-stop");
+    webServer.stop_web_server();
+    return;
+  }
+  if (!validatingPortableUpdate())
     cron_tick();
-  if (global.statisticsEnabled)
-    statistics::tick();
+}
+
+void begin_runtime_shutdown();
+void drain_runtime_shutdown();
+
+void shutdown_runtime() {
+  begin_runtime_shutdown();
+  drain_runtime_shutdown();
+  statistics::shutdown();
+  shutdownGlobalCurlHandlePool();
+  completeRuntimeCoordinatorShutdown();
+}
+
+void begin_runtime_shutdown() {
+  requestRuntimeCoordinatorShutdown();
+}
+
+void drain_runtime_shutdown() {
+  (void)joinRuntimeCoordinator();
+}
+
+std::string publishRuntimeState() {
+  const std::string path = getEnv("SUBCONVERTER_RUNTIME_STATE_FILE");
+  if (path.empty())
+    return "";
+
+  rapidjson::StringBuffer buffer;
+  rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+  writer.StartObject();
+  writer.Key("schema");
+  writer.Int(1);
+  writer.Key("pid");
+  writer.Int64(static_cast<int64_t>(getpid()));
+  writer.Key("listen_address");
+  writer.String(global.listenAddress.c_str());
+  writer.Key("listen_port");
+  writer.Int(global.listenPort);
+  writer.Key("statistics_enabled");
+  writer.Bool(global.statisticsEnabled);
+  writer.Key("version");
+  writer.String(VERSION);
+  writer.Key("build_id");
+  writer.String(BUILD_ID);
+  writer.EndObject();
+
+  const int result = fileWrite(path, buffer.GetString(), true);
+  if (fileCommitFailed(result)) {
+    writeLog(LOG_LEVEL_WARNING,
+             "RUNTIME_STATE_WRITE_FAILED action=continue-without-state");
+    return "";
+  }
+  return path;
 }
 
 int main(int argc, char *argv[]) {
+#ifdef _WIN32
+  const UINT original_console_output_code_page = GetConsoleOutputCP();
+  const bool console_output_code_page_changed =
+      original_console_output_code_page != 0 &&
+      original_console_output_code_page != CP_UTF8 &&
+      SetConsoleOutputCP(CP_UTF8) != 0;
+  defer(if (console_output_code_page_changed)
+            SetConsoleOutputCP(original_console_output_code_page);)
+#endif
 #ifndef _DEBUG
-  std::string prgpath = argv[0];
-  setcd(prgpath); // first switch to program directory
-#endif            // _DEBUG
-  if (fileExist("pref.toml"))
-    global.prefPath = "pref.toml";
-  else if (fileExist("pref.yml"))
-    global.prefPath = "pref.yml";
-  else if (!fileExist("pref.ini")) {
-    if (fileExist("pref.example.toml")) {
-      fileCopy("pref.example.toml", "pref.toml");
-      global.prefPath = "pref.toml";
-    } else if (fileExist("pref.example.yml")) {
-      fileCopy("pref.example.yml", "pref.yml");
-      global.prefPath = "pref.yml";
-    } else if (fileExist("pref.example.ini"))
-      fileCopy("pref.example.ini", "pref.ini");
+  // The v1.16.2 launcher already selected the data directory (or probe).
+  if (getEnv("SUBCONVERTER_PORTABLE_RUNTIME") != "1") {
+    std::string prgpath = argv[0];
+    setcd(prgpath);
   }
+#endif
+  const PreferenceFileSelection default_preference =
+      prepareDefaultPreferenceFile();
+  global.prefPath = default_preference.path;
   chkArg(argc, argv);
+  if (default_preference.status ==
+      PreferenceFileStatus::CopyCommittedUnsynced) {
+    writeLog(LOG_LEVEL_WARNING,
+             "DEFAULT_PREFERENCE_COPY_VISIBLE source=" +
+                 default_preference.source +
+                 " destination=" + default_preference.path +
+                 " new_file_visible=true durability=unconfirmed "
+                 "action=continue");
+  }
+  if (defaultPreferenceRequiresExit(default_preference, global.prefPath)) {
+    const bool temporary_remaining =
+        default_preference.status ==
+        PreferenceFileStatus::CopyFailedTemporaryRemaining;
+    writeLog(LOG_LEVEL_FATAL,
+             std::string("DEFAULT_PREFERENCE_COPY_FAILED") +
+                 " source=" + default_preference.source +
+                 " destination=" + default_preference.path +
+                 " new_file_visible=false" +
+                 (temporary_remaining
+                      ? " temporary_file_remaining=true"
+                      : " temporary_file_remaining=false") +
+                 " action=exit");
+    return 1;
+  }
   setcd(global.prefPath); // then switch to pref directory
-  writeLog(0, "SubConverter-Extended " VERSION " 正在启动...", LOG_LEVEL_INFO);
+  writeLog(LOG_LEVEL_INFO, "SubConverter-Extended " VERSION " 正在启动...");
 #ifdef _WIN32
   WSADATA wsaData;
   if (WSAStartup(MAKEWORD(1, 1), &wsaData) != 0) {
-    // std::cerr<<"WSAStartup failed.\n";
-    writeLog(0, "WSAStartup 初始化失败。", LOG_LEVEL_FATAL);
+    writeLog(LOG_LEVEL_FATAL, "WSAStartup 初始化失败。");
     return 1;
   }
-  UINT origcp = GetConsoleOutputCP();
-  defer(SetConsoleOutputCP(origcp);) SetConsoleOutputCP(65001);
+  defer(WSACleanup();)
 #else
   signal(SIGPIPE, SIG_IGN);
   signal(SIGABRT, SIG_IGN);
@@ -149,50 +322,42 @@ int main(int argc, char *argv[]) {
   signal(SIGINT, signal_handler);
 
   SetConsoleTitle("SubConverter-Extended " VERSION);
-  readConf();
-  statistics::initialize();
-  // vfs::vfs_read("vfs.ini");
-  if (!global.updateRulesetOnRequest)
-    refreshRulesets(global.customRulesets, global.rulesetsContent);
-
-  // API_MODE and API_TOKEN environment variables removed
-  // APIMode is hardcoded to true for security
-  auto normalize_managed_prefix = [](const std::string &raw_value) {
-    std::string value = trimWhitespace(raw_value, true, true);
-    while (value.size() > 1 && value.back() == '/' && !endsWith(value, "://"))
-      value.pop_back();
-    return value;
-  };
-  global.managedConfigPrefix = normalize_managed_prefix(global.managedConfigPrefix);
-  std::string env_managed_config_prefix =
-      normalize_managed_prefix(getEnv("MANAGED_CONFIG_PREFIX"));
-  std::string env_managed_prefix =
-      normalize_managed_prefix(getEnv("MANAGED_PREFIX"));
-  if (!env_managed_config_prefix.empty() && !env_managed_prefix.empty() &&
-      env_managed_config_prefix != env_managed_prefix) {
-    writeLog(0,
-             "同时设置了 MANAGED_CONFIG_PREFIX 和 MANAGED_PREFIX，使用 "
-             "MANAGED_CONFIG_PREFIX。",
-             LOG_LEVEL_WARNING);
+  if (!readConf())
+    return 1;
+  writeLog(LOG_LEVEL_INFO,
+      "并发运行参数：HTTP handler threads=" +
+          std::to_string(global.maxConcurThreads) +
+          ", ruleset executor workers/queue=" +
+          std::to_string(rulesetExecutorWorkerCount()) + "/" +
+          std::to_string(rulesetExecutorQueueCapacity()) +
+          ", curl pool cap=" +
+          std::to_string(curlHandlePoolCapacity(
+              static_cast<size_t>(global.maxConcurThreads))) +
+          ", ExternalConfig cache=" +
+          std::to_string(externalConfigCacheMaxEntries()) + " entries/" +
+          std::to_string(externalConfigCacheMaxBytes()) + " bytes" +
+          ", ruleset conversion cache=" +
+          std::to_string(rulesetConversionCacheMaxEntries()) + " entries/" +
+          std::to_string(rulesetConversionCacheMaxBytes()) + " bytes。");
+  // Register cleanup before any background refresh starts. The HTTP backend
+  // drains accepted requests before returning, so only then may the executor
+  // cancel unobserved work and release its curl leases before the pool stops.
+  defer(shutdown_runtime();)
+  if (!prepareRuntimeCoordinator())
+    return 1;
+  if (!commitRuntimeCoordinator())
+    return 1;
+  if (!validatingPortableUpdate()) {
+    statistics::initialize();
+    if (!global.updateRulesetOnRequest)
+      refreshRulesets(global.customRulesets, global.rulesetsContent);
   }
-  if (!env_managed_config_prefix.empty())
-    global.managedConfigPrefix = env_managed_config_prefix;
-  else if (!env_managed_prefix.empty())
-    global.managedConfigPrefix = env_managed_prefix;
-  global.templateVars["managed_config_prefix"] = global.managedConfigPrefix;
+  startResourceControlRuntime();
+
+  publishSettingsSnapshot(std::make_shared<const Settings>(global));
 
   if (global.generatorMode)
     return simpleGenerator();
-
-  /*
-  webServer.append_response("GET", "/", "text/plain", [](RESPONSE_CALLBACK_ARGS)
-  -> std::string
-  {
-      return "SubConverter-Extended " VERSION " backend\n";
-  });
-  */
-
-  webServer.append_redirect("/", "/version");
 
   webServer.append_response("GET", "/version/favicon-dark.svg",
                             "image/svg+xml; charset=utf-8",
@@ -210,12 +375,10 @@ int main(int argc, char *argv[]) {
   if (global.statisticsEnabled) {
     webServer.append_response(
         "GET", "/dashboard", "text/html; charset=utf-8",
-        global.dashboardAuthEnabled ? dashboard_auth::page
-                                    : dashboard_page::page);
+        dashboard_auth::page);
     webServer.append_response(
         "GET", "/dashboard/data", "application/json; charset=utf-8",
-        global.dashboardAuthEnabled ? dashboard_auth::data
-                                    : statistics::dashboardData);
+        dashboard_auth::data);
   }
 
   webServer.append_response(
@@ -233,132 +396,67 @@ int main(int argc, char *argv[]) {
                               return "ok\n";
                             });
 
-  /*
-  webServer.append_response("GET", "/refreshrules", "text/plain",
-                            [](RESPONSE_CALLBACK_ARGS) -> std::string {
-                              // Token authentication disabled - no
-                              // authorization required
-                              refreshRulesets(global.customRulesets,
-                                              global.rulesetsContent);
-                              return "done\n";
-                            });
-  */
-
-  /*
-  webServer.append_response("GET", "/readconf", "text/plain",
-                            [](RESPONSE_CALLBACK_ARGS) -> std::string {
-                              // Token authentication disabled - no
-                              // authorization required
-                              readConf();
-                              if (!global.updateRulesetOnRequest)
-                                refreshRulesets(global.customRulesets,
-                                                global.rulesetsContent);
-                              return "done\n";
-                            });
-  */
-
-  /*
-  webServer.append_response(
-      "POST", "/updateconf", "text/plain",
-      [](RESPONSE_CALLBACK_ARGS) -> std::string {
-        // Token authentication disabled - no authorization required
-        std::string type = getUrlArg(request.argument, "type");
-        if (type == "form" || type == "direct") {
-          fileWrite(global.prefPath, request.postdata, true);
-        } else {
-          response.status_code = 501;
-          return "Not Implemented\n";
-        }
-
-        readConf();
-        if (!global.updateRulesetOnRequest)
-          refreshRulesets(global.customRulesets, global.rulesetsContent);
-        return "done\n";
-      });
-  */
-
-  /*
-  webServer.append_response("GET", "/flushcache", "text/plain",
-                            [](RESPONSE_CALLBACK_ARGS) -> std::string {
-                              // Token authentication disabled - no
-                              // authorization required
-                              flushCache();
-                              return "done";
-                            });
-  */
-
+  const auto convert = global.statisticsEnabled ? subconverterTracked : subconverter;
+  async_response_callback convert_async;
+  if (global.resourceControlEffective != "compat")
+    convert_async = global.statisticsEnabled ? subconverterTrackedAsync
+                                             : subconverterAsync;
   webServer.append_response("GET", "/sub", "text/plain;charset=utf-8",
-                            global.statisticsEnabled ? subconverterTracked
-                                                     : subconverter);
-
-  webServer.append_response("HEAD", "/sub", "text/plain",
-                            global.statisticsEnabled ? subconverterTracked
-                                                     : subconverter);
-
-  /*
-  webServer.append_response("GET", "/sub2clashr", "text/plain;charset=utf-8",
-                            simpleToClashR);
-
-  webServer.append_response("GET", "/surge2clash", "text/plain;charset=utf-8",
-                            surgeConfToClash);
-  */
+                            convert, convert_async);
+  webServer.append_response("HEAD", "/sub", "text/plain", convert, convert_async);
 
   webServer.append_response("GET", "/getruleset", "text/plain;charset=utf-8",
                             getRuleset);
 
-  /*
-  webServer.append_response("GET", "/getprofile", "text/plain;charset=utf-8",
-                            getProfile);
-
-  webServer.append_response("GET", "/render", "text/plain;charset=utf-8",
-                            renderTemplate);
-  */
-
-  if (!global.APIMode) {
-    webServer.append_response("GET", "/get", "text/plain;charset=utf-8",
-                              [](RESPONSE_CALLBACK_ARGS) -> std::string {
-                                std::string url = urlDecode(
-                                    getUrlArg(request.argument, "url"));
-                                return webGet(url, "");
-                              });
-
-    webServer.append_response(
-        "GET", "/getlocal", "text/plain;charset=utf-8",
-        [](RESPONSE_CALLBACK_ARGS) -> std::string {
-          return fileGet(urlDecode(getUrlArg(request.argument, "path")));
-        });
-  }
-
-  // webServer.append_response("POST", "/create-profile",
-  // "text/plain;charset=utf-8", createProfile);
-
-  // webServer.append_response("GET", "/list-profiles",
-  // "text/plain;charset=utf-8", listProfiles);
-
-  std::string env_port = getEnv("PORT");
-  if (!env_port.empty())
-    global.listenPort = to_int(env_port, global.listenPort);
+  const std::string runtime_state_path = publishRuntimeState();
+  defer(if (!runtime_state_path.empty())
+            std::remove(runtime_state_path.c_str());)
   if (global.securityProfile == "lan" &&
       (global.listenAddress == "0.0.0.0" || global.listenAddress == "::")) {
-    writeLog(0,
+    writeLog(LOG_LEVEL_WARNING,
              "当前安全档位为 lan，但正在监听所有网络接口。面向公网部署请使用 "
-             "security.profile=public。",
-             LOG_LEVEL_WARNING);
+             "security.profile=public。");
   }
-  listener_args args = {global.listenAddress,   global.listenPort,
-                        global.maxPendingConns, global.maxConcurThreads,
-                        cron_tick_caller,       200};
+  logSecurityPosture();
+  int listen_backlog = global.maxPendingConns;
+  std::size_t request_body_limit = 100 * 1024 * 1024;
+  const ResourceControlSnapshot listener_resources =
+      resourceControlSnapshot();
+  if (listener_resources.effective_mode == "force_max" &&
+      listener_resources.calculated_force_max_budget.valid) {
+    listen_backlog = static_cast<int>(std::min<uint64_t>(
+        listener_resources.calculated_force_max_budget
+            .transport_queue_entries,
+        INT_MAX));
+    const ForceMaxBudget &budget =
+        listener_resources.calculated_force_max_budget;
+    request_body_limit = forceMaxRequestBodyLimit(
+        budget.transport_active_bytes, request_body_limit);
+  }
+  listener_args args = {
+      global.listenAddress,
+      global.listenPort,
+      global.maxPendingConns,
+      listen_backlog,
+      global.maxConcurThreads,
+      cron_tick_caller,
+      200,
+      static_cast<uint32_t>(global.requestDeadlineMs),
+      begin_runtime_shutdown,
+      drain_runtime_shutdown,
+      request_body_limit,
+      refreshResourceControlThreadBaseline};
+  if (listener_resources.effective_mode == "force_max" &&
+      listener_resources.calculated_force_max_budget.valid) {
+    args.accepted_conn = static_cast<int>(std::min<uint64_t>(
+        listener_resources.calculated_force_max_budget.accepted_connections,
+        INT_MAX));
+    args.wait_on_connection_capacity = true;
+  }
   // std::cout<<"Serving HTTP @
   // http://"<<listen_address<<":"<<listen_port<<std::endl;
-  writeLog(0,
+  writeLog(LOG_LEVEL_INFO,
            "正在启动 HTTP 服务：http://" + global.listenAddress + ":" +
-               std::to_string(global.listenPort),
-           LOG_LEVEL_INFO);
-  int ret = webServer.start_web_server_multi(&args);
-  statistics::shutdown();
-
-#ifdef _WIN32
-  WSACleanup();
-#endif // _WIN32
-  return ret;
+               std::to_string(global.listenPort));
+  return webServer.start_web_server(&args);
 }

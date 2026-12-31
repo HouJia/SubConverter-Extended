@@ -2,11 +2,19 @@ custom:
   enable_rule_generator: false
   overwrite_original_rules: false
 
+  # SubConverter-Extended-only complete Clash rules; target=clash only.
+  # Traditional subconverter ignores these fields.
+  # ruleprepend:
+  #   - https://example.com/first.list
+  # ruleappend:
+  #   - https://example.com/last.yaml
+
   proxy_groups:
   - {import: snippets/groups_forcerule.txt}
 
 #  rulesets:
-#  - {import: snippets/ruleset_remote.txt}
+#  - {import: snippets/rulesets_remote.txt}
+#  - {ruleset: "clash-ipcidr:https://example.com/cn-ip.yaml", group: "🎯 全球直连", interval: 28800, options: ["no-resolve"]}
 
   clash_rule_base: base/forcerule.yml
 #  surge_rule_base: base/surge.conf
@@ -17,9 +25,10 @@ custom:
 #  loon_rule_base: base/loon.conf
 #  sssub_rule_base: base/shadowsocks_base.json
 #  singbox_rule_base: base/singbox.json
+#  stash_rule_base: base/stash.yaml
 
 #  rename_node:
-#  - {import: snippet/rename.txt}
+#  - {import: snippets/rename_node.txt}
 
 #  add_emoji: true
 #  remove_old_emoji: true

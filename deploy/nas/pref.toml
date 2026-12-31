@@ -166,7 +166,7 @@ config_update_interval = 86400
 # If config_update_strict is set to true, Surge will require a force update after the interval.
 config_update_strict = false
 
-# Device ID to be written to rewrite scripts for some version of Quantumult X 
+# Device ID to be written to rewrite scripts for some version of Quantumult X
 quanx_device_id = ""
 
 [surge_external_proxy]
@@ -332,7 +332,7 @@ country_headers = ["CF-IPCountry", "X-Geo-Country", "X-Vercel-IP-Country", "Clou
 # true = HTTP Basic；公网 /subapi/dashboard 须开启
 enabled = true
 username = "io8oi"
-# 勿将真实密码提交 Git；部署前用环境变量 DASHBOARD_AUTH_PASSWORD 注入（见 deploy-to-qnap.sh）
+# 勿将真实密码提交 Git；仅在仓库外配置，运行时只读挂载
 password = "CHANGE_ME"
 max_failures = 5
 window_seconds = 300

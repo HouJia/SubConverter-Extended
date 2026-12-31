@@ -8,6 +8,29 @@
 #include "proxygroup.h"
 #include "regmatch.h"
 #include "ruleset.h"
+#include "utils/logger.h"
+
+inline void warnUnknownRulesetOptions(const StrArray &unknown_options)
+{
+    for(const String &option : unknown_options)
+        writeLog(LOG_LEVEL_WARNING, "未知规则集选项 '" + option + "'，已忽略。");
+}
+
+inline bool isSelectHealthCheckUrl(const String &value)
+{
+    String scheme = toLower(value);
+    return startsWith(scheme, "http://") || startsWith(scheme, "https://");
+}
+
+inline void normalizeSelectHealthCheck(ProxyGroupConfig &conf)
+{
+    if(conf.Type != ProxyGroupType::Select || !conf.Url.empty() ||
+       conf.Proxies.empty() || !isSelectHealthCheckUrl(conf.Proxies.back()))
+        return;
+
+    conf.Url = std::move(conf.Proxies.back());
+    conf.Proxies.pop_back();
+}
 
 namespace toml
 {
@@ -24,6 +47,7 @@ namespace toml
             {
             case "select"_hash:
                 conf.Type = ProxyGroupType::Select;
+                conf.Url = find_or<String>(v, "url", "");
                 break;
             case "url-test"_hash:
                 conf.Type = ProxyGroupType::URLTest;
@@ -80,6 +104,7 @@ namespace toml
             conf.Timeout = find_or(v, "timeout", 5);
             conf.Proxies = find_or<StrArray>(v, "rule", {});
             conf.UsingProvider = find_or<StrArray>(v, "use", {});
+            normalizeSelectHealthCheck(conf);
             if(conf.Proxies.empty() && conf.UsingProvider.empty())
                 throw serialization_error(format_error("Proxy Group must contains at least one of proxy match rule or provider!", v.location(), "here"), v.location());
             if(v.contains("disable-udp"))
@@ -98,28 +123,6 @@ namespace toml
             String type = find_or<String>(v, "type", "surge-ruleset");
             switch(hash_(type))
             {
-            /*
-            case "surge-ruleset"_hash:
-                conf.Type = RulesetType::SurgeRuleset;
-                conf.Url = "surge:";
-                break;
-            case "quantumultx"_hash:
-                conf.Type = RulesetType::QuantumultX;
-                conf.Url = "quanx:";
-                break;
-            case "clash-domain"_hash:
-                conf.Type = RulesetType::ClashDomain;
-                conf.Url = type;
-                break;
-            case "clash-ipcidr"_hash:
-                conf.Type = RulesetType::ClashIpCidr;
-                conf.Url = type;
-                break;
-            case "clash-classic"_hash:
-                conf.Type = RulesetType::ClashClassic;
-                conf.Url = type;
-                break;
-            */
             case "surge-ruleset"_hash:
                 conf.Url = "surge:";
                 break;
@@ -136,6 +139,10 @@ namespace toml
             }
             conf.Url += find<String>(v, "ruleset");
             conf.Interval = find_or<Integer>(v, "interval", 86400);
+            StrArray unknown_options;
+            conf.Options = parseRulesetOptions(
+                find_or<StrArray>(v, "options", {}), &unknown_options);
+            warnUnknownRulesetOptions(unknown_options);
             return conf;
         }
     };
@@ -237,7 +244,8 @@ namespace INIBinding
                     continue;
                 }
 
-                if(conf.Type == ProxyGroupType::URLTest || conf.Type == ProxyGroupType::LoadBalance || conf.Type == ProxyGroupType::Fallback)
+                if(conf.Type == ProxyGroupType::URLTest || conf.Type == ProxyGroupType::LoadBalance ||
+                   conf.Type == ProxyGroupType::Fallback || conf.Type == ProxyGroupType::Smart)
                 {
                     if(rules_upper_bound < 5)
                         continue;
@@ -257,6 +265,7 @@ namespace INIBinding
                     else
                         conf.Proxies.emplace_back(std::move(vArray[i]));
                 }
+                normalizeSelectHealthCheck(conf);
                 confs.emplace_back(std::move(conf));
             }
             return confs;
@@ -281,25 +290,10 @@ namespace INIBinding
             for(const String &x : arr)
             {
                 RulesetConfig conf;
-                String::size_type pos = x.find(",");
-                if(pos == String::npos)
+                StrArray unknown_options;
+                if(!parseRulesetConfigLine(x, conf, &unknown_options))
                     continue;
-                conf.Group = x.substr(0, pos);
-                if(x.substr(pos + 1, 2) == "[]")
-                {
-                    conf.Url = x.substr(pos + 1);
-                    //conf.Type = RulesetType::SurgeRuleset;
-                    confs.emplace_back(std::move(conf));
-                    continue;
-                }
-                String::size_type epos = x.rfind(",");
-                if(pos != epos)
-                {
-                    conf.Interval = to_int(x.substr(epos + 1), 0);
-                    conf.Url = x.substr(pos + 1, epos - pos - 1);
-                }
-                else
-                    conf.Url = x.substr(pos + 1);
+                warnUnknownRulesetOptions(unknown_options);
                 confs.emplace_back(std::move(conf));
             }
             return confs;

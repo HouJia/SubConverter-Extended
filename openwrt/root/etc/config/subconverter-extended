@@ -1,0 +1,12 @@
+config service 'service'
+	option config_version '2'
+	option config_file '/etc/subconverter/pref.toml'
+
+config update 'update'
+	option enabled '1'
+	option auto_check '1'
+	option auto_install '0'
+	option check_interval '86400'
+	option install_start '03:00'
+	option install_end '05:00'
+	option proxy_mode 'auto'

@@ -91,7 +91,7 @@ def run_checks(base_url: str, timeout: int, snapshot_dir: Path | None, update: b
         "说明",
         "项目",
         "详情",
-        "来源哈希",
+        "来源摘要",
         "包含过滤",
         "排除过滤",
     ]
@@ -155,7 +155,7 @@ def run_checks(base_url: str, timeout: int, snapshot_dir: Path | None, update: b
         "/sub",
         {
             "target": "clash",
-            "url": "https://example.com/sub",
+            "url": SAMPLE_SS_LINK,
             "config": DISABLE_RULEGEN_CONFIG,
             "list": "true",
             "explain": "true",

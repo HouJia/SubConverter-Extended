@@ -1,32 +1,31 @@
-#!/bin/bash
-# Build Go static library for mihomo parser bridge
+#!/usr/bin/env bash
+# Build the Mihomo parser bridge as a static c-archive.
 
-set -e
+set -euo pipefail
 
 cd "$(dirname "$0")"
 
 echo "==> Downloading Go dependencies..."
-echo "==> Downloading Go dependencies..."
 go mod download
 
-echo "==> Generating supported schemes header..."
-go run ../scripts/generate_schemes.go ../src/parser/mihomo_schemes.h
-
-echo "==> Generating parameter compatibility header..."
-go run ../scripts/generate_param_compat.go -o ../src/parser/param_compat.h
+echo "==> Generating proxy validation metadata and parser headers..."
+bash ../scripts/ci/generate-bridge.sh
 
 echo "==> Building static library..."
-go build \
+CGO_ENABLED=1 go build \
+    -trimpath \
     -buildmode=c-archive \
     -ldflags="-s -w" \
     -o libmihomo.a \
-    converter.go
+    .
 
-echo "==> Build完成！"
+echo "==> Build completed."
 echo "Generated files:"
-ls -lh libmihomo.a libmihomo.h
+ls -lh libmihomo.a libmihomo.h mihomo_capabilities.json
 
 echo ""
 echo "==> Library info:"
-file libmihomo.a
+if command -v file >/dev/null 2>&1; then
+    file libmihomo.a
+fi
 size libmihomo.a 2>/dev/null || stat -c%s libmihomo.a

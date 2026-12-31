@@ -4,7 +4,7 @@ FROM mirror.gcr.io/library/golang:latest AS go-builder
 # Docker Buildx 自动注入目标架构信息
 ARG TARGETARCH
 ARG TARGETVARIANT
-ARG MIHOMO_REF="Meta"
+ARG MIHOMO_REF="Alpha"
 ARG MIHOMO_CACHE_BUST=1
 ARG REFRESH_GO_DEPS=false
 
@@ -22,21 +22,41 @@ RUN apt-get update && \
 # Copy committed Go module files and source.
 COPY bridge/go.mod bridge/go.sum ./
 COPY bridge/converter.go ./
+COPY bridge/age.go ./
+COPY bridge/parser.go ./
+COPY bridge/preprocess.go ./
+COPY bridge/mieru.go ./
+COPY bridge/mrs.go ./
 
 RUN set -xe && \
+    retry_go_dependency() { \
+      attempt=1; \
+      while ! "$@"; do \
+        if [ "${attempt}" = 3 ]; then \
+          echo "Go dependency command failed after ${attempt} attempts" >&2; \
+          return 1; \
+        fi; \
+        echo "Go dependency command attempt ${attempt} failed; retrying" >&2; \
+        sleep "$((attempt * 5))"; \
+        attempt="$((attempt + 1))"; \
+      done; \
+    } && \
     if [ "${REFRESH_GO_DEPS}" = "true" ]; then \
       echo "MIHOMO_CACHE_BUST=$MIHOMO_CACHE_BUST" && \
-      go get github.com/metacubex/mihomo@${MIHOMO_REF} && \
-      go get -u all && \
-      go mod tidy; \
+      retry_go_dependency go get github.com/metacubex/mihomo@${MIHOMO_REF} && \
+      mihomo_version="$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)" && \
+      test -n "${mihomo_version}" && \
+      retry_go_dependency go get -u all && \
+      retry_go_dependency go get "github.com/metacubex/mihomo@${mihomo_version}" && \
+      go mod tidy && \
+      test "$(go list -m -f '{{.Version}}' github.com/metacubex/mihomo)" = "${mihomo_version}"; \
     else \
-      go mod download; \
+      retry_go_dependency go mod download; \
     fi
 
-# Copy scripts for scheme generation
-COPY scripts/ ../scripts/
-RUN go run ../scripts/generate_schemes.go mihomo_schemes.h
-RUN go run ../scripts/generate_param_compat.go -o param_compat.h
+COPY scripts/generate_*.go ../scripts/
+COPY scripts/ci/generate-bridge.sh ../scripts/ci/
+RUN bash ../scripts/ci/generate-bridge.sh .
 
 # Build static library (enable CGO for glibc)
 # 根据目标架构自动配置交叉编译环境
@@ -80,8 +100,8 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     git g++ build-essential cmake python3 python3-pip \
     pkg-config curl \
-    libcurl4-openssl-dev libpcre2-dev rapidjson-dev \
-    libyaml-cpp-dev ca-certificates ninja-build ccache && \
+    libcurl4-openssl-dev libpcre2-dev libboost-dev rapidjson-dev \
+    ca-certificates ninja-build ccache && \
     rm -rf /var/lib/apt/lists/*
 
 # quickjspp
@@ -134,19 +154,17 @@ COPY --from=go-builder /build/bridge/go.sum /src/bridge/go.sum
 # build SubConverter-Extended from THIS repository source (provided by build context)
 WORKDIR /src
 COPY . /src
-COPY --from=go-builder /build/bridge/mihomo_schemes.h /src/src/parser/mihomo_schemes.h
-COPY --from=go-builder /build/bridge/param_compat.h /src/src/parser/param_compat.h
+COPY --from=go-builder /build/bridge/proxy_validation_generated.go /src/bridge/proxy_validation_generated.go
+COPY --from=go-builder /build/bridge/mihomo_schemes.h /build/bridge/param_compat.h /src/src/parser/
 
 RUN set -xe && \
     if [ "${REFRESH_HEADERS}" = "true" ]; then \
-      echo "Downloading latest cpp-httplib..." && \
-      curl -fsSL https://raw.githubusercontent.com/yhirose/cpp-httplib/master/httplib.h -o include/httplib.h && \
       echo "Downloading latest nlohmann/json..." && \
-      curl -fsSL https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp && \
+      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp && \
       echo "Downloading latest inja..." && \
-      curl -fsSL https://raw.githubusercontent.com/pantor/inja/master/single_include/inja/inja.hpp -o include/inja.hpp && \
+      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://raw.githubusercontent.com/pantor/inja/master/single_include/inja/inja.hpp -o include/inja.hpp && \
       echo "Downloading latest jpcre2..." && \
-      curl -fsSL https://raw.githubusercontent.com/jpcre2/jpcre2/master/src/jpcre2.hpp -o include/jpcre2.hpp && \
+      curl --retry 5 --retry-all-errors --retry-delay 5 -fsSL https://raw.githubusercontent.com/jpcre2/jpcre2/master/src/jpcre2.hpp -o include/jpcre2.hpp && \
       echo "Copying pinned quickjspp from compiled source..." && \
       cp /usr/include/quickjspp.hpp include/quickjspp.hpp; \
     else \
@@ -154,7 +172,8 @@ RUN set -xe && \
     fi
 
 RUN set -xe && \
-    [ -n "${SHA}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${SHA}\"/ " src/version.h || true && \
+    BUILD_ID="$(printf '%.7s' "${SHA}")" && \
+    [ -n "${BUILD_ID}" ] && sed -i "s/#define BUILD_ID \"\"/#define BUILD_ID \"${BUILD_ID}\"/ " src/version.h || true && \
     [ -n "${VERSION}" ] && sed -i "s/#define VERSION \"dev\"/#define VERSION \"${VERSION}\"/" src/version.h || true && \
     [ -n "${BUILD_DATE}" ] && sed -i "s/#define BUILD_DATE \"\"/#define BUILD_DATE \"${BUILD_DATE}\"/" src/version.h || true && \
     # Copy Go library to bridge directory for CMake detection
@@ -196,13 +215,14 @@ RUN apt-get update && \
       curl_runtime=libcurl4; \
     fi && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    libpcre2-8-0 "$curl_runtime" libyaml-cpp-dev ca-certificates tzdata && \
+    libpcre2-8-0 "$curl_runtime" libstdc++6 ca-certificates tzdata && \
     ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && \
     echo $TZ > /etc/timezone && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/subconverter /usr/bin/subconverter
 COPY --from=builder /src/base /base/
+COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
 
 # 确保二进制可执行
 RUN chmod +x /usr/bin/subconverter

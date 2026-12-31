@@ -1,6 +1,11 @@
-#include <string>
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <map>
-#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <quickjspp.hpp>
 #include <utility>
 #include <quickjs/quickjs-libc.h>
@@ -12,12 +17,13 @@
 #include "handler/multithread.h"
 #include "handler/webget.h"
 #include "handler/settings.h"
+#include "handler/settings_view.h"
 #include "parser/config/proxy.h"
+#include "utils/base64/base64.h"
 #include "utils/map_extra.h"
+#include "utils/logger.h"
 #include "utils/system.h"
 #include "script_quickjs.h"
-
-std::string parseProxy(const std::string &source);
 
 static const std::string qjs_require_module {R"(import * as std from 'std'
 import * as os from 'os'
@@ -224,11 +230,37 @@ public:
     std::string method = "GET";
     std::string url;
     std::string proxy;
+    bool proxy_specified = false;
     qjs_fetch_Headers headers;
     std::string cookies;
     std::string postdata;
     explicit qjs_fetch_Request(std::string url) : url(std::move(url)) {}
 };
+
+static bool qjs_has_own_property(JSContext *ctx, JSValueConst object,
+                                 const char *name)
+{
+    JSPropertyEnum *properties = nullptr;
+    uint32_t count = 0;
+    if(JS_GetOwnPropertyNames(ctx, &properties, &count, object,
+                              JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+        return false;
+
+    bool found = false;
+    for(uint32_t index = 0; index < count; index++)
+    {
+        const char *property = JS_AtomToCString(ctx, properties[index].atom);
+        if(property != nullptr)
+        {
+            found = found || std::strcmp(property, name) == 0;
+            JS_FreeCString(ctx, property);
+        }
+        JS_FreeAtom(ctx, properties[index].atom);
+    }
+    // JS_GetOwnPropertyNames allocates with QuickJS's allocator.
+    js_free(ctx, properties);
+    return found;
+}
 
 class qjs_fetch_Response
 {
@@ -310,10 +342,15 @@ namespace qjs
         static qjs_fetch_Request unwrap(JSContext *ctx, JSValueConst v)
         {
             qjs_fetch_Request request;
-            request.method = unwrap_free<std::string>(ctx, v, "method");
+            // Keep the documented Request default when the object literal only
+            // supplies a URL (the usual fetch({url: ...}) form).
+            if(qjs_has_own_property(ctx, v, "method"))
+                request.method = unwrap_free<std::string>(ctx, v, "method");
             request.url = unwrap_free<std::string>(ctx, v, "url");
             request.postdata = unwrap_free<std::string>(ctx, v, "data");
-            request.proxy = unwrap_free<std::string>(ctx, v, "proxy");
+            request.proxy_specified = qjs_has_own_property(ctx, v, "proxy");
+            if(request.proxy_specified)
+                request.proxy = unwrap_free<std::string>(ctx, v, "proxy");
             request.cookies = unwrap_free<std::string>(ctx, v, "cookies");
             request.headers = unwrap_free<qjs_fetch_Headers>(ctx, v, "headers");
             return request;
@@ -366,7 +403,23 @@ static qjs_fetch_Response qjs_fetch(qjs_fetch_Request request)
     }
 
     std::string response_headers;
-    FetchArgument argument {method, request.url, request.proxy, &request.postdata, &request.headers.headers, &request.cookies, 0};
+    const Settings &settings = effectiveSettings();
+    ProxyPolicy proxy = request.proxy_specified
+                            ? parseProxy(request.proxy, settings.proxyBypass)
+                            : parseProxy(settings.proxyConfig,
+                                         settings.proxyBypass);
+    const std::shared_ptr<RequestContext> request_context =
+        captureCurrentRequestContext();
+    const auto deadline = request_context
+        ? request_context->deadline()
+        : std::chrono::steady_clock::time_point::max();
+    const RequestCancellationToken cancellation = request_context
+        ? request_context->cancellationToken()
+        : RequestCancellationToken();
+    FetchArgument argument {
+        method, request.url, proxy, &request.postdata,
+        &request.headers.headers, &request.cookies, 0, false,
+        FetchContext::TrustedConfig, deadline, cancellation};
     FetchResult result {&response.status_code, &response.content, &response_headers, &response.cookies};
 
     webGet(argument, result);
@@ -378,11 +431,6 @@ static qjs_fetch_Response qjs_fetch(qjs_fetch_Request request)
 static std::string qjs_getUrlArg(const std::string &url, const std::string &request)
 {
     return getUrlArg(url, request);
-}
-
-std::string getGeoIP(const std::string &address, const std::string &proxy)
-{
-    return fetchFile("https://api.ip.sb/geoip/" + address, parseProxy(proxy), global.cacheConfig);
 }
 
 void script_runtime_init(qjs::Runtime &runtime)
@@ -401,31 +449,65 @@ int ShowMsgbox(const std::string &title, const std::string &content, uint16_t ty
 #endif // _WIN32
 }
 
-template<typename... Targs>
-struct Lambda {
-    template<typename Tret, typename T>
-    static Tret lambda_ptr_exec(Targs... args) {
-        return (Tret) (*(T*)fn<T>())(args...);
-    }
-
-    template<typename Tret = void, typename Tfp = Tret(*)(Targs...), typename T>
-    static Tfp ptr(T& t) {
-        fn<T>(&t);
-        return (Tfp) lambda_ptr_exec<Tret, T>;
-    }
-
-    template<typename T>
-    static void* fn(void* new_fn = nullptr) {
-        static void* fn;
-        if (new_fn != nullptr)
-            fn = new_fn;
-        return fn;
-    }
-};
-
 uint32_t currentTime()
 {
     return time(nullptr);
+}
+
+struct QjsSleepWaitState
+{
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool cancellation_requested = false;
+};
+
+void qjsSleep(int interval)
+{
+    if(interval <= 0)
+        return;
+    const std::shared_ptr<RequestContext> request_context =
+        captureCurrentRequestContext();
+    if(!request_context)
+    {
+        sleepMs(interval);
+        return;
+    }
+
+    const auto wait_state = std::make_shared<QjsSleepWaitState>();
+    RequestCancellationRegistration registration =
+        request_context->registerCancellationCallback([wait_state] {
+            {
+                std::lock_guard<std::mutex> lock(wait_state->mutex);
+                wait_state->cancellation_requested = true;
+            }
+            wait_state->condition.notify_all();
+        });
+    const auto requested_end =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(interval);
+    const auto deadline = request_context->deadline();
+    const auto wait_until =
+        deadline == std::chrono::steady_clock::time_point::max()
+            ? requested_end
+            : std::min(requested_end, deadline);
+    std::unique_lock<std::mutex> lock(wait_state->mutex);
+    (void)wait_state->condition.wait_until(
+        lock, wait_until, [&request_context, &wait_state] {
+        return wait_state->cancellation_requested ||
+               request_context->cancellationToken()
+                   .isCancellationRequested();
+        });
+}
+
+int qjsFileWrite(const std::string &path, const std::string &content,
+                 bool overwrite)
+{
+    if(const auto request_context = captureCurrentRequestContext();
+       request_context &&
+       (request_context->cancellationToken().isCancellationRequested() ||
+        request_context->deadlineExceeded()))
+        return -1;
+    return fileWrite(path, content, overwrite);
 }
 
 int script_context_init(qjs::Context &context)
@@ -489,6 +571,14 @@ int script_context_init(qjs::Context &context)
             .fun<&Proxy::AllowInsecure>("AllowInsecure")
             .fun<&Proxy::TLS13>("TLS13")
             .fun<&Proxy::SnellVersion>("SnellVersion")
+            .fun<&Proxy::SnellReuse>("SnellReuse")
+            .fun<&Proxy::SnellUserKey>("SnellUserKey")
+            .fun<&Proxy::SnellNetwork>("SnellNetwork")
+            .fun<&Proxy::SnellMode>("SnellMode")
+            .fun<&Proxy::SnellUDPPort>("SnellUDPPort")
+            .fun<&Proxy::ShadowTLSPassword>("ShadowTLSPassword")
+            .fun<&Proxy::ShadowTLSSNI>("ShadowTLSSNI")
+            .fun<&Proxy::ShadowTLSVersion>("ShadowTLSVersion")
             .fun<&Proxy::ServerName>("ServerName")
             .fun<&Proxy::SelfIP>("SelfIP")
             .fun<&Proxy::SelfIPv6>("SelfIPv6")
@@ -500,17 +590,33 @@ int script_context_init(qjs::Context &context)
             .fun<&Proxy::AllowedIPs>("AllowedIPs")
             .fun<&Proxy::KeepAlive>("KeepAlive")
             .fun<&Proxy::TestUrl>("TestUrl")
-            .fun<&Proxy::ClientId>("ClientId");
+            .fun<&Proxy::ClientId>("ClientId")
+            .fun<&Proxy::Ports>("Ports")
+            .fun<&Proxy::Auth>("Auth")
+            .fun<&Proxy::AuthStr>("AuthStr")
+            .fun<&Proxy::Alpn>("Alpn")
+            .fun<&Proxy::AlpnList>("AlpnList")
+            .fun<&Proxy::UpMbps>("UpMbps")
+            .fun<&Proxy::DownMbps>("DownMbps")
+            .fun<&Proxy::HysteriaHopInterval>("HysteriaHopInterval")
+            .fun<&Proxy::MieruProfile>("MieruProfile")
+            .fun<&Proxy::MieruSourceId>("MieruSourceId")
+            .fun<&Proxy::MieruSourceRemark>("MieruSourceRemark")
+            .fun<&Proxy::MieruBindingIndex>("MieruBindingIndex")
+            .fun<&Proxy::MieruHasUnknownParameters>("MieruHasUnknownParameters")
+            .fun<&Proxy::MieruHandshakeMode>("MieruHandshakeMode")
+            .fun<&Proxy::MieruTrafficPattern>("MieruTrafficPattern")
+            .fun<&Proxy::Insecure>("Insecure");
         context.global().add<&makeDataURI>("makeDataURI")
             .add<&qjs_fetch>("fetch")
             .add<&base64Encode>("atob")
             .add<&base64Decode>("btoa")
             .add<&currentTime>("time")
-            .add<&sleepMs>("sleep")
+            .add<&qjsSleep>("sleep")
             .add<&ShowMsgbox>("msgbox")
             .add<&qjs_getUrlArg>("getUrlArg")
             .add<&fileGet>("fileGet")
-            .add<&fileWrite>("fileWrite");
+            .add<&qjsFileWrite>("fileWrite");
         context.eval(R"(
         import * as interUtils from 'interUtils'
         globalThis.Request = interUtils.Request
@@ -543,7 +649,10 @@ int script_cleanup(qjs::Context &context)
 void script_print_stack(qjs::Context &context)
 {
     auto exc = context.getException();
-    std::cerr << "脚本异常：" << (std::string) exc << std::endl;
+    writeLog(LOG_LEVEL_ERROR,
+             "SCRIPT_EXCEPTION detail=" + static_cast<std::string>(exc));
     if((bool) exc["stack"])
-        std::cerr << "脚本堆栈：" << (std::string) exc["stack"] << std::endl;
+        writeLog(LOG_LEVEL_ERROR,
+                 "SCRIPT_STACK detail=" +
+                     static_cast<std::string>(exc["stack"]));
 }

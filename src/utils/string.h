@@ -1,6 +1,7 @@
 #ifndef STRING_H_INCLUDED
 #define STRING_H_INCLUDED
 
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <sstream>
@@ -13,7 +14,6 @@ using string_array = std::vector<std::string>;
 using string_view_array = std::vector<std::string_view>;
 using string_map = std::map<std::string, std::string>;
 using string_multimap = std::multimap<std::string, std::string>;
-using string_pair_array = std::vector<std::pair<std::string, std::string>>;
 
 std::vector<std::string> split(const std::string &s, const std::string &separator);
 std::vector<std::string_view> split(std::string_view s, char separator);
@@ -27,7 +27,14 @@ std::string join(InputIt first, InputIt last, const std::string &delimiter)
         return "";
     if(std::next(first) == last)
         return *first;
-    return std::accumulate(std::next(first), last, *first, [&](const std::string &a, const std::string &b) {return a + delimiter + b; });
+
+    std::string result = *first;
+    for(++first; first != last; ++first)
+    {
+        result.append(delimiter);
+        result.append(*first);
+    }
+    return result;
 }
 
 std::string getUrlArg(const std::string &url, const std::string &request);
@@ -36,18 +43,15 @@ std::string replaceAllDistinct(std::string str, const std::string &old_value, co
 std::string trimOf(const std::string& str, char target, bool before = true, bool after = true);
 std::string trim(const std::string& str, bool before = true, bool after = true);
 std::string trimQuote(const std::string &str, bool before = true, bool after = true);
-void trimSelfOf(std::string &str, char target, bool before = true, bool after = true);
 std::string trimWhitespace(const std::string &str, bool before = false, bool after = true);
 std::string randomStr(int len);
 bool isStrUTF8(const std::string &data);
+std::string truncateUtf8(const std::string &value, size_t max_bytes);
 
-void removeUTF8BOM(std::string &data);
-std::string UTF8ToCodePoint(const std::string &data);
 std::string toLower(const std::string &str);
 std::string toUpper(const std::string &str);
 void processEscapeChar(std::string &str);
 void processEscapeCharReverse(std::string &str);
-int parseCommaKeyValue(const std::string &input, const std::string &separator, string_pair_array &result);
 
 inline bool strFind(const std::string &str, const std::string &target)
 {
@@ -117,36 +121,6 @@ inline OutType to_number(const InType &value, OutType def_value = 0)
 }
 
 int to_int(const std::string &str, int def_value = 0);
-
-template <typename Type>
-concept StringConstructible = requires(Type a) {
-    { std::string(a) } -> std::same_as<std::string>;
-};
-
-template <typename Container, typename Element>
-concept Insertable = requires(Container a, Element b) {
-    { a.insert(b) } -> std::same_as<typename Container::iterator>;
-};
-
-template<typename Container, typename KeyType, typename ValueType>
-requires Insertable<Container, std::pair<std::string, ValueType>>
-void fillMap(Container& map, KeyType&& key, ValueType&& value) {
-    map.insert({std::string(std::forward<KeyType>(key)), std::forward<ValueType>(value)});
-}
-
-template<typename Container, typename KeyType, typename ValueType, typename... Args>
-requires Insertable<Container, std::pair<std::string, ValueType>>
-void fillMap(Container& map, KeyType&& key, ValueType&& value, Args&&... args) {
-    map.insert({std::string(std::forward<KeyType>(key)), std::forward<ValueType>(value)});
-    fillMap(map, std::forward<Args>(args)...);
-}
-
-template<typename KeyType, typename ValueType, typename... Args>
-std::multimap<std::string, ValueType> multiMapOf(KeyType&& key, ValueType&& value, Args&&... args) {
-    std::multimap<std::string, ValueType> result;
-    fillMap(result, std::forward<KeyType>(key), std::forward<ValueType>(value), std::forward<Args>(args)...);
-    return result;
-}
 
 #ifndef HAVE_TO_STRING
 namespace std
