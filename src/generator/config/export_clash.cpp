@@ -1,6 +1,8 @@
 #include "subexport_internal.h"
 
 #include <algorithm>
+#include <fstream>
+#include <unordered_set>
 #include <functional>
 #include <limits>
 #include <type_traits>
@@ -1415,6 +1417,77 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
 } // namespace
 
+// A lazy provider with no downloaded members is not evidence of emptiness.
+// Only accept a trusted local snapshot for this exact source and filter.
+// Run after rule expansion so a named rule target or relay hop is never lost.
+static void pruneInventory(YAML::Node root, const extra_settings &ext,
+                           const std::string &additional_rules) {
+  if (!ext.clash_new_field_name || ext.clash_script || ext.providers.size() > 1)
+    return;
+  const YAML::Node view = root;
+  const auto groups = view["proxy-groups"];
+  if (!groups || !groups.IsSequence()) return;
+  YAML::Node known;
+  if (!ext.providers.empty()) {
+    try {
+      std::ifstream in("/run/subconverter/inventory.json");
+      if (!in) return;
+      auto inventory = YAML::Load(in);
+      const auto &provider = ext.providers.front();
+      if (!inventory[provider.url].IsMap()) return;
+      known = inventory[provider.url];
+    } catch (const YAML::Exception &) { return; }
+  }
+  std::unordered_set<std::string> drop;
+  for (const auto &g : groups) {
+    const auto name = g["name"].Scalar();
+    if (name.rfind("地区 · ", 0) != 0 && name.find("原生 ISP") == std::string::npos)
+      continue;
+    const auto ps = g["proxies"];
+    const auto use = g["use"];
+    if (use && use.size()) {
+      if (ext.providers.empty() || use.size()!=1 ||
+          use[0].Scalar()!=ext.providers.front().name || (ps && ps.size()) ||
+          !known[name].IsScalar() || !g["filter"] ||
+          known[name].Scalar()!=g["filter"].Scalar()) continue;
+    } else if (!ext.providers.empty() || !ps || ps.size()!=1 || ps[0].Scalar()!="REJECT")
+      continue;
+    if (additional_rules.find(name)==std::string::npos) drop.insert(name);
+  }
+  if (drop.empty()) return;
+  if (view["rules"]) {
+    for (const auto &rule : view["rules"]) {
+      if (!rule.IsScalar()) return;
+      for (auto it=drop.begin(); it!=drop.end();) {
+        if (rule.Scalar().find(*it)!=std::string::npos) it=drop.erase(it);
+        else ++it;
+      }
+    }
+  }
+  for (const auto &g : groups)
+    if (g["type"].Scalar()=="relay" && g["proxies"])
+      for (const auto &p : g["proxies"]) drop.erase(p.Scalar());
+  if (drop.empty()) return;
+  YAML::Node kept(YAML::NodeType::Sequence);
+  kept.SetStyle(groups.Style());
+  for (YAML::Node g : groups) {
+    if (drop.count(g["name"].Scalar())) continue;
+    auto ps = static_cast<const YAML::Node &>(g)["proxies"];
+    if (ps && ps.size()) {
+      for (size_t i=ps.size(); i>0; --i)
+        if (drop.count(ps[i-1].Scalar())) ps.remove(i-1);
+      if (!ps.size()) {
+        if (static_cast<const YAML::Node &>(g)["use"]) {
+          g.remove("proxies");
+          g["empty-fallback"]="REJECT";
+        } else ps.push_back("REJECT");
+      }
+    }
+    kept.push_back(g);
+  }
+  root["proxy-groups"]=kept;
+}
+
 std::string proxyToClash(std::vector<Proxy> &nodes,
                          const std::string &base_conf,
                          std::vector<RulesetContent> &ruleset_content_array,
@@ -1437,7 +1510,8 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
 
   populateClashConfig(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf);
 
-  const auto dump_document = [&] {
+  const auto dump_document = [&](const std::string &additional = "") {
+    pruneInventory(yamlnode, ext, additional);
     // Reorder whole nodes. Textual insertion can match a nested key or a
     // string value and loses providers when a template has no groups.
     const YAML::Node &root = yamlnode;
@@ -1572,5 +1646,5 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
                                  ext.overwrite_original_rules,
                                  ext.clash_new_field_name, ext.rule_stats,
                                  max_output_bytes);
-  return dump_document() + rules;
+  return dump_document(rules) + rules;
 }

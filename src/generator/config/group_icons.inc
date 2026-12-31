@@ -12,7 +12,7 @@
 {"底座 · 🎚️ 手动切换","https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f39a.png"},
 {"系统 · 🐟 漏网之鱼","https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f41f.png"},
 {"工具 · 🔜 Cursor","https://cursor.com/apple-touch-icon.png"},
-{"场景 · 🧠 境外 AI","https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/2728.png"},
+{"场景 · 🧠 境外 AI","https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f9e0.png"},
 {"场景 · 💬 即时通讯","https://telegram.org/img/t_logo.png"},
 {"场景 · 📢 谷歌推送","https://www.gstatic.com/images/branding/product/2x/googleg_48dp.png"},
 {"场景 · 🎬 海外音影社","https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/1f3ac.png"},
