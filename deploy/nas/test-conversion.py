@@ -18,7 +18,13 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   if proto=='provider':assert len(order)==31
   assert all('1f9e0.png' in g['icon'] for g in groups if '境外 AI' in g['name'])
   assert all(g['icon'].startswith('https://') for g in groups)
-  assert all(order[v]<order[g['name']] for g in groups for v in g.get('proxies',[]) if v in order)
+  expected=[l.split('=',1)[1].split(chr(96))[0] for l in Path('deploy/nas/config-template.ini').read_text().splitlines() if l.startswith('custom_proxy_group=')]
+  assert list(order)==[name for name in expected if name in order]
+  assert len(order)==len(groups)
+  assert '最优节点' in groups[-8 if proto!='known' else -2]['name']
+  optimum=next(g for g in groups if g['name'].endswith('最优节点'))
+  assert 'DIRECT' not in optimum.get('proxies',[])
+  assert all(v in order or v in ('DIRECT','REJECT','PASS','REJECT-DROP') or v in {p['name'] for p in c.get('proxies',[])} for g in groups for v in g.get('proxies',[]))
   if proto in ('provider','known'):
    dynamic=[g for g in c['proxy-groups'] if g.get('use') and not g.get('proxies')]
    assert len(dynamic)>=(2 if proto=="known" else 8) and all(g.get('empty-fallback')=='REJECT' for g in dynamic)
