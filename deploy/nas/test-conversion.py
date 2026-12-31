@@ -10,6 +10,10 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   data=build_opener(ProxyHandler({})).open('http://127.0.0.1:'+port+'/sub?'+query,timeout=10).read()
   c=yaml.safe_load(data)
   assert len(c['rules'])>100 and c['rules'][-1].startswith('MATCH,')
+  groups=c['proxy-groups']
+  order={g['name']:i for i,g in enumerate(groups)}
+  assert len(order)==31 and all(g['icon'].startswith('https://') for g in groups)
+  assert all(order[v]<order[g['name']] for g in groups for v in g.get('proxies',[]) if v in order)
   if proto=='provider':
    dynamic=[g for g in c['proxy-groups'] if g.get('use') and not g.get('proxies')]
    assert len(dynamic)>=8 and all(g.get('empty-fallback')=='REJECT' for g in dynamic)

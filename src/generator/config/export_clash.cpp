@@ -1253,6 +1253,11 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
     string_array filtered_nodelist;
 
     singlegroup["name"] = x.Name;
+    static const std::unordered_map<std::string, std::string> group_icons{
+#include "group_icons.inc"
+    };
+    if (const auto icon = group_icons.find(x.Name); icon != group_icons.end())
+      singlegroup["icon"] = icon->second;
     if (x.Type == ProxyGroupType::Smart)
       singlegroup["type"] = std::string("url-test");
     else
