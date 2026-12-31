@@ -21,7 +21,10 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   expected=[l.split('=',1)[1].split(chr(96))[0] for l in Path('deploy/nas/config-template.ini').read_text().splitlines() if l.startswith('custom_proxy_group=')]
   assert list(order)==[name for name in expected if name in order]
   assert len(order)==len(groups)
-  assert '最优节点' in groups[-8 if proto!='known' else -2]['name']
+  assert len(expected)==31 and expected[-8].endswith('最优节点')
+  if proto in ('known','provider'):
+   assert groups[-2 if proto=='known' else -8]['name']==expected[-8]
+  assert all(name.startswith('地区 · ') or name.endswith('原生 ISP') for name in expected if name not in order)
   optimum=next(g for g in groups if g['name'].endswith('最优节点'))
   assert 'DIRECT' not in optimum.get('proxies',[])
   assert all(v in order or v in ('DIRECT','REJECT','PASS','REJECT-DROP') or v in {p['name'] for p in c.get('proxies',[])} for g in groups for v in g.get('proxies',[]))
