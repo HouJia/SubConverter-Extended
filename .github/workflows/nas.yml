@@ -1,0 +1,49 @@
+name: NAS candidate
+on:
+  push:
+    branches: [jace/main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/houjia/subconverter-extended:sha-${{ github.sha }}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash deploy/nas/build-candidate.sh
+      - run: |
+          python3 -m pip install --user PyYAML==6.0.2
+          bash deploy/nas/test-candidate.sh
+      - run: |
+          docker save "$IMAGE" | gzip -1 > image.tar.gz
+          sha256sum image.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nas-amd64
+          path: |
+            image.tar.gz
+            SHA256SUMS
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.repository == 'HouJia/SubConverter-Extended' && github.ref == 'refs/heads/jace/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nas-amd64
+      - run: |
+          sha256sum -c SHA256SUMS
+          docker load -i image.tar.gz
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker inspect --format '{{json .RepoDigests}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
