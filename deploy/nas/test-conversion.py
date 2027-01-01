@@ -4,7 +4,7 @@ from pathlib import Path
 import yaml
 import sys
 port=sys.argv[1].split(':')[-1]
-for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.example.org#Sample'),('tuic','tuic://00000000-0000-4000-8000-000000000001:test@demo.example.org:443?sni=demo.example.org#Sample'),('hy2','hysteria2://test@demo.example.org:443?obfs=salamander&obfs-password=test&sni=demo.example.org#Sample'),('vless','vless://00000000-0000-4000-8000-000000000001@demo.example.org:443?type=tcp&security=tls&sni=demo.example.org#Sample'),('provider','https://example.org/sub'),('known','provider:订阅 · 示例节点,https://example.org/known'),('compact','https://example.org/known|socks://demo:pass@home.example.org:1080#旁路由')]:
+for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.example.org#Sample'),('tuic','tuic://00000000-0000-4000-8000-000000000001:test@demo.example.org:443?sni=demo.example.org#Sample'),('hy2','hysteria2://test@demo.example.org:443?obfs=salamander&obfs-password=test&sni=demo.example.org#Sample'),('vless','vless://00000000-0000-4000-8000-000000000001@demo.example.org:443?type=tcp&security=tls&sni=demo.example.org#Sample'),('provider','https://example.org/sub'),('known','provider:订阅 · 示例节点,https://example.org/known'),('compact','https://example.org/known|socks://demo:pass@home.example.org:1080#国内%20·%20南方中转')]:
  try:
   query=urlencode(dict(target='clash',url=link,config='config/houjia.local-template.ini',expand='false',ua='ClashMeta/1.19'))
   data=build_opener(ProxyHandler({})).open('http://127.0.0.1:'+port+'/sub?'+query,timeout=60).read()
@@ -53,9 +53,11 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   assert all(v in order or v in ('DIRECT','REJECT','PASS','REJECT-DROP') or v in {p['name'] for p in c.get('proxies',[])} for g in groups for v in g.get('proxies',[]))
   if proto=='compact':
    assert len([g for g in groups if not g.get('hidden')])==13
-   assert groups[7]['proxies'][0]==groups[8]['proxies'][0]=='旁路由'
+   assert groups[7]['proxies'][0]==groups[8]['proxies'][0]=='国内 · 南方中转'
    assert c['rules'][4]=='DOMAIN,home.example.org,DIRECT'
-   assert c['proxies'][0]['name']=='旁路由'
+   assert c['proxies'][0]['name']=='国内 · 南方中转'
+   assert all('国内 · 南方中转' in g['exclude-filter'] for g in groups if g['type']=='url-test')
+   assert all('国内 · 南方中转' not in g.get('proxies',[]) for g in groups if g['name'] not in ('底座 · 国内出口','底座 · 代理出口'))
   if proto in ('provider','known','compact'):
    dynamic=[g for g in c['proxy-groups'] if g.get('use') and not g.get('proxies')]
    assert len(dynamic)>=(3 if proto=="provider" else 2) and all(g.get('empty-fallback')=='REJECT' for g in dynamic)

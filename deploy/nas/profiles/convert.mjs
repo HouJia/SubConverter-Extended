@@ -27,7 +27,7 @@ export async function convert({edition, home, sources, nodes}, request = fetch, 
   if (nodes.length) {
     for (const node of nodes) {
       if (!node.name || !node.server || !Number.isInteger(node.port) || node.port < 1 ||
-          node.port > 65535 || node.name==='旁路由' || node['dialer-proxy'] ||
+          node.port > 65535 || node.name==='国内 · 南方中转' || node['dialer-proxy'] ||
           node['routing-mark'] || node['interface-name'] ||
           !/^(ss|ssr|vmess|vless|trojan|hysteria2?|tuic|anytls|socks5|http|snell|wireguard)$/.test(node.type))
         throw Error('invalid node')
@@ -40,7 +40,7 @@ export async function convert({edition, home, sources, nodes}, request = fetch, 
     if (url.protocol!=='socks5:' || !url.hostname || !Number(url.port) || url.search ||
         url.hash || (url.pathname && url.pathname!=='/') || /[|\s]/.test(home))
       throw Error('invalid home')
-    inputs.push('socks://'+url.href.slice('socks5://'.length).replace(/\/$/,'')+'#旁路由')
+    inputs.push('socks://'+url.href.slice('socks5://'.length).replace(/\/$/,'')+'#'+encodeURIComponent('国内 · 南方中转'))
   }
   const params = new URLSearchParams({target:'clash',url:inputs.join('|'),
     config:'config/houjia.local-template.ini',expand:'false',list:'false'})

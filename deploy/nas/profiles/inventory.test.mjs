@@ -4,7 +4,7 @@ import {countryGroups} from './inventory.mjs'
 
 test('多节点独立聚合，单节点共用其它国家，排除特殊线路', () => {
   const {preferred, regions} = countryGroups(['美国-1','美国-2','美国-2','🇯🇵 Tokyo','日本 2',
-    '香港 1','台湾 2','澳大利亚','美国-ISP','旁路由'])
+    '香港 1','台湾 2','澳大利亚','美国-ISP','国内 · 南方中转'])
   assert.equal(preferred,'地区 · 美国节点')
   assert.deepEqual(regions.map(g=>g.name),['地区 · 美国节点','地区 · 日本节点','地区 · 其它国家'])
   assert.equal(regions[2].filter,'^(?:香港 1|台湾 2|澳大利亚)$')
@@ -27,4 +27,17 @@ test('已登记节点源使用原生名称，未知来源不套用，拒绝分�
   }
   await convert(input,request,{[source]:{label:'订阅 · 示例节点'}})
   await assert.rejects(convert(input,request,{[source]:{label:'one,two'}}))
+})
+
+test('精简版将南方中转编码为一个 SOCKS5 节点并保留名称内的空格', async () => {
+  const {convert} = await import('./convert.mjs')
+  const source = 'https://example.org/sub'
+  const input = {edition:'work', home:'socks5://home.example:1080', sources:[source], nodes:[]}
+  const request = async url => {
+    const entries = new URL(url).searchParams.get('url').split('|')
+    assert.equal(entries.length, 2)
+    assert.equal(decodeURIComponent(entries[1]), 'socks://home.example:1080#国内 · 南方中转')
+    return new Response('proxy-groups: []\nrules: []')
+  }
+  await convert(input, request, {})
 })

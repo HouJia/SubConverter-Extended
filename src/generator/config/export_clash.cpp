@@ -1488,7 +1488,7 @@ static void applyEdition(YAML::Node root) {
   if (nodes && nodes.IsSequence()) {
     for (const auto &p : nodes) {
       inline_names.insert(p["name"].Scalar());
-      if (p["name"].Scalar() == "旁路由" && p["type"].Scalar() == "socks5") {
+      if (p["name"].Scalar() == "国内 · 南方中转" && p["type"].Scalar() == "socks5") {
         compact = true;
         endpoint = p["server"].Scalar();
       }
@@ -1508,7 +1508,7 @@ static void applyEdition(YAML::Node root) {
     const auto name = g["name"].Scalar();
     g["hidden"] = compact && !visible.count(name);
     if (g["type"].Scalar() == "url-test") {
-      g["exclude-filter"] = "(?i)(海外用户专用|原生|isp|旁路由)";
+      g["exclude-filter"] = "(?i)(海外用户专用|原生|isp|国内 · 南方中转)";
       g["empty-fallback"] = "REJECT";
       continue;
     }
@@ -1517,12 +1517,12 @@ static void applyEdition(YAML::Node root) {
     if (!options || !options.IsSequence()) continue;
     const bool entry = name == "底座 · 国内出口" || name == "底座 · 代理出口";
     YAML::Node choices(YAML::NodeType::Sequence);
-    if (compact && entry) choices.push_back("旁路由");
+    if (compact && entry) choices.push_back("国内 · 南方中转");
     // Inline nodes may precede fixed policy choices. Keep the template's
     // first policy as the default for both flat nodes and HTTP providers.
     YAML::Node inline_nodes(YAML::NodeType::Sequence);
     for (const auto &v : options) {
-      if (v.Scalar() == "旁路由") continue;
+      if (v.Scalar() == "国内 · 南方中转") continue;
       if (inline_names.count(v.Scalar())) inline_nodes.push_back(v.Scalar());
       else choices.push_back(v.Scalar());
     }

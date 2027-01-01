@@ -1,7 +1,7 @@
 const B = '底座 · 代理出口'
 const US = '地区 · 美国节点'
 const OTHER = '地区 · 其它国家'
-const excluded = /海外用户专用|原生|isp|旁路由/i
+const excluded = /海外用户专用|原生|isp|国内 · 南方中转/i
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const countryNames = new Intl.DisplayNames('zh-CN', {type:'region', fallback:'none'})
 const english = new Intl.DisplayNames('en', {type:'region', fallback:'none'})
