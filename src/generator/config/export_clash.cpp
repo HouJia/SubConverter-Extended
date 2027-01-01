@@ -1432,7 +1432,7 @@ static bool applyCountryGroups(YAML::Node root, const YAML::Node &known) {
   bool has_b = false;
   for (const auto &g : groups) {
     if (g["name"].Scalar() == us) pool = YAML::Clone(g);
-    if (g["name"].Scalar() == "底座 · B 组") has_b = true;
+    if (g["name"].Scalar() == "底座 · 代理出口") has_b = true;
   }
   if (!has_b || !pool.IsDefined() || !pool.IsMap()) return false;
   std::unordered_set<std::string> names;
@@ -1495,12 +1495,12 @@ static void applyEdition(YAML::Node root) {
   if (!groups || !groups.IsSequence()) return;
   const std::unordered_set<std::string> visible{
       "系统 · QUIC 控制", "场景 · AI 服务", "大厂 · Cursor", "验证 · 期望代理",
-      "验证 · 期望直连", "办公 · 滴滴内网", "大厂 · 苹果", "底座 · A 组",
-      "底座 · B 组", "底座 · 最优节点", "场景 · 即时通讯", "大厂 · 谷歌",
+      "验证 · 期望直连", "办公 · 滴滴内网", "大厂 · 苹果", "底座 · 国内出口",
+      "底座 · 代理出口", "底座 · 最优节点", "场景 · 即时通讯", "大厂 · 谷歌",
       "系统 · 漏网之鱼"};
   bool unified = false;
   for (const auto &g : groups)
-    if (g["name"].Scalar() == "底座 · B 组") unified = true;
+    if (g["name"].Scalar() == "底座 · 代理出口") unified = true;
   if (!unified) return;
   for (YAML::Node g : groups) {
     const auto name = g["name"].Scalar();
@@ -1513,7 +1513,7 @@ static void applyEdition(YAML::Node root) {
     if (name == "系统 · QUIC 控制") continue;
     const auto options = static_cast<const YAML::Node &>(g)["proxies"];
     if (!options || !options.IsSequence()) continue;
-    const bool entry = name == "底座 · A 组" || name == "底座 · B 组";
+    const bool entry = name == "底座 · 国内出口" || name == "底座 · 代理出口";
     YAML::Node choices(YAML::NodeType::Sequence);
     if (compact && entry) choices.push_back("旁路由");
     for (const auto &v : options)

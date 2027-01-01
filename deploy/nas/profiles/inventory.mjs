@@ -1,4 +1,4 @@
-const B = '底座 · B 组'
+const B = '底座 · 代理出口'
 const US = '地区 · 美国节点'
 const OTHER = '地区 · 其它国家'
 const excluded = /海外用户专用|原生|isp|旁路由/i

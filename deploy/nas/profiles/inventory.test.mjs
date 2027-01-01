@@ -13,5 +13,5 @@ test('单一美国节点直选，缺少美国回退 B，名称按字面量匹配
   const result=countryGroups(['美国 (1)+','英国'])
   assert.equal(result.preferred,'美国 (1)+')
   assert.ok(new RegExp(result.regions[0].filter).test(result.preferred))
-  assert.deepEqual(countryGroups(['unknown']),{preferred:'底座 · B 组',regions:[]})
+  assert.deepEqual(countryGroups(['unknown']),{preferred:'底座 · 代理出口',regions:[]})
 })

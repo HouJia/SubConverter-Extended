@@ -28,7 +28,7 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   assert groups[0]['name']=='系统 · QUIC 控制'
   assert c['rules'][-1]=='MATCH,系统 · 漏网之鱼'
   assert 'DIRECT' not in groups[8].get('proxies',[])
-  assert '底座 · A 组' not in groups[8].get('proxies',[])
+  assert '底座 · 国内出口' not in groups[8].get('proxies',[])
   if proto in ('known','compact'):
    assert groups[-1]['filter']=='^(?:美国一|美国二)$'
   optimum=next(g for g in groups if g['name'].endswith('最优节点'))
