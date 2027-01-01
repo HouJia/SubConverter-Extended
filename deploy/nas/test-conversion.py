@@ -4,7 +4,7 @@ from pathlib import Path
 import yaml
 import sys
 port=sys.argv[1].split(':')[-1]
-for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.example.org#Sample'),('tuic','tuic://00000000-0000-4000-8000-000000000001:test@demo.example.org:443?sni=demo.example.org#Sample'),('hy2','hysteria2://test@demo.example.org:443?obfs=salamander&obfs-password=test&sni=demo.example.org#Sample'),('vless','vless://00000000-0000-4000-8000-000000000001@demo.example.org:443?type=tcp&security=tls&sni=demo.example.org#Sample'),('provider','https://example.org/sub'),('known','https://example.org/known'),('compact','https://example.org/known|socks://demo:pass@home.example.org:1080#旁路由')]:
+for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.example.org#Sample'),('tuic','tuic://00000000-0000-4000-8000-000000000001:test@demo.example.org:443?sni=demo.example.org#Sample'),('hy2','hysteria2://test@demo.example.org:443?obfs=salamander&obfs-password=test&sni=demo.example.org#Sample'),('vless','vless://00000000-0000-4000-8000-000000000001@demo.example.org:443?type=tcp&security=tls&sni=demo.example.org#Sample'),('provider','https://example.org/sub'),('known','provider:订阅 · 示例节点,https://example.org/known'),('compact','https://example.org/known|socks://demo:pass@home.example.org:1080#旁路由')]:
  try:
   query=urlencode(dict(target='clash',url=link,config='config/houjia.local-template.ini',expand='false',ua='ClashMeta/1.19'))
   data=build_opener(ProxyHandler({})).open('http://127.0.0.1:'+port+'/sub?'+query,timeout=10).read()
@@ -16,6 +16,9 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
    assert len(order)==27
    assert all(not any(k in v for k in ['香港节点','台湾节点','日本节点','新加坡节点','其它国家','原生 ISP']) for g in groups for v in [g['name']]+g.get('proxies',[]))
   if proto=='provider':assert len(order)==28
+  if proto=='known':
+   assert list(c['proxy-providers'])==['订阅 · 示例节点']
+   assert all(g.get('use')==['订阅 · 示例节点'] for g in groups[1:])
   assert all('1f9e0.png' in g['icon'] for g in groups if 'AI 服务' in g['name'])
   assert all(g['icon'].startswith('https://') for g in groups)
   expected=[l.split('=',1)[1].split(chr(96))[0] for l in Path('deploy/nas/config-template.ini').read_text().splitlines() if l.startswith('custom_proxy_group=')]

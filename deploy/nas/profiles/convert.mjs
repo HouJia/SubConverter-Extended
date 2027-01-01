@@ -1,13 +1,28 @@
+import {readFileSync} from 'node:fs'
+
+function registeredProviders() {
+  try {
+    return JSON.parse(readFileSync('/run/subconverter/inventory.json', 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return {}
+    throw error
+  }
+}
+
 // The saved recipe only selects inputs. SubConverter returns the final YAML.
-export async function convert({edition, home, sources, nodes}, request = fetch) {
+export async function convert({edition, home, sources, nodes}, request = fetch, inventory = registeredProviders()) {
   if (!['work','home'].includes(edition) || (edition==='work') !== Boolean(home) ||
       !Array.isArray(sources) || !Array.isArray(nodes) || sources.length > 20 ||
       nodes.length > 200 || (!sources.length && !nodes.length)) throw Error('invalid profile')
-  const inputs = [...new Set(sources)]
-  for (const source of inputs) {
+  const inputs = []
+  for (const source of new Set(sources)) {
     const url = new URL(source)
     if (url.protocol !== 'https:' || url.username || url.password || url.hash ||
         /[|\s\x00-\x1f]/.test(source)) throw Error('invalid source')
+    const label = inventory[source]?.label
+    if (label && (typeof label !== 'string' || !/^[\p{L}\p{N} ·_-]{1,48}$/u.test(label)))
+      throw Error('invalid provider label')
+    inputs.push(label ? 'provider:' + label + ',' + source : source)
   }
   if (nodes.length) {
     for (const node of nodes) {

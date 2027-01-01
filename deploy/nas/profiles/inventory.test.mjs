@@ -15,3 +15,16 @@ test('单一美国节点直选，缺少美国回退 B，名称按字面量匹配
   assert.ok(new RegExp(result.regions[0].filter).test(result.preferred))
   assert.deepEqual(countryGroups(['unknown']),{preferred:'底座 · 代理出口',regions:[]})
 })
+
+test('已登记节点源使用原生名称，未知来源不套用，拒绝分隔符', async () => {
+  const {convert} = await import('./convert.mjs')
+  const source='https://example.org/sub'
+  const other='https://example.org/other'
+  const input={edition:'home',home:'',nodes:[],sources:[source,other]}
+  const request=async url=>{
+    assert.equal(new URL(url).searchParams.get('url'),'provider:订阅 · 示例节点,'+source+'|'+other)
+    return new Response('proxy-groups: []\nrules: []')
+  }
+  await convert(input,request,{[source]:{label:'订阅 · 示例节点'}})
+  await assert.rejects(convert(input,request,{[source]:{label:'one,two'}}))
+})
