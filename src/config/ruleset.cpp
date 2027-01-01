@@ -90,6 +90,11 @@ RulesetOptions parseRulesetOptions(const StrArray &raw_options,
             result.no_resolve = true;
             continue;
         }
+        if(option == "clash-format=yaml")
+        {
+            result.clash_yaml = true;
+            continue;
+        }
         constexpr std::string_view stash_format_prefix = "stash-format=";
         if(option.rfind(stash_format_prefix, 0) == 0)
         {

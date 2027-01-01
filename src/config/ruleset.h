@@ -16,10 +16,12 @@ struct RulesetOptions
 {
     bool no_resolve = false;
     String stash_format;
+    bool clash_yaml = false;
 
     bool operator==(const RulesetOptions &r) const
     {
-        return no_resolve == r.no_resolve && stash_format == r.stash_format;
+        return no_resolve == r.no_resolve && stash_format == r.stash_format &&
+               clash_yaml == r.clash_yaml;
     }
 };
 

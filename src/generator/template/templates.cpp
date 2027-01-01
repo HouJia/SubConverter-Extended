@@ -814,11 +814,12 @@ std::string renderClashScript(YAML::Node &base_rule, std::vector<RulesetContent>
         const std::string &direct_url = rule_path;
         bool direct_mrs =
             native && hasExtension(direct_url, ".mrs");
+        // A native domain provider may publish a YAML payload under a .txt URL.
         bool direct_txt =
-            native && hasExtension(direct_url, ".txt");
+            native && !x.options.clash_yaml && hasExtension(direct_url, ".txt");
         bool direct_yaml =
             native &&
-            (hasExtension(direct_url, ".yaml") ||
+            (x.options.clash_yaml || hasExtension(direct_url, ".yaml") ||
              hasExtension(direct_url, ".yml"));
         std::string provider_format =
             direct_mrs ? "mrs" :

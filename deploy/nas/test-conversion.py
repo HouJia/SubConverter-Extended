@@ -10,6 +10,14 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   data=build_opener(ProxyHandler({})).open('http://127.0.0.1:'+port+'/sub?'+query,timeout=60).read()
   c=yaml.safe_load(data)
   assert len(c['rules'])>100 and c['rules'][-1].startswith('MATCH,')
+  provider = c['rule-providers']['reject']
+  assert provider['url']=='https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/reject.txt'
+  assert provider['behavior']=='domain' and provider['format']=='yaml' and provider['interval']==86400
+  assert 'RULE-SET,reject,系统 · 广告拦截' in c['rules']
+  assert 'GEOSITE,category-ads-all,系统 · 广告拦截' in c['rules']
+  assert 'GEOSITE,cursor,大厂 · Cursor' in c['rules'] and 'GEOSITE,xai,大厂 · Cursor' in c['rules']
+  assert 'DOMAIN,accounts.spacexsi.com,大厂 · Cursor' in c['rules']
+  assert 'DOMAIN-SUFFIX,grokusercontent.com,大厂 · Cursor' in c['rules']
   groups=c['proxy-groups']
   order={g['name']:i for i,g in enumerate(groups)}
   if proto in ('known','compact'):
