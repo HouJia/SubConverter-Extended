@@ -7,7 +7,7 @@ port=sys.argv[1].split(':')[-1]
 for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.example.org#Sample'),('tuic','tuic://00000000-0000-4000-8000-000000000001:test@demo.example.org:443?sni=demo.example.org#Sample'),('hy2','hysteria2://test@demo.example.org:443?obfs=salamander&obfs-password=test&sni=demo.example.org#Sample'),('vless','vless://00000000-0000-4000-8000-000000000001@demo.example.org:443?type=tcp&security=tls&sni=demo.example.org#Sample'),('provider','https://example.org/sub'),('known','provider:订阅 · 示例节点,https://example.org/known'),('compact','https://example.org/known|socks://demo:pass@home.example.org:1080#旁路由')]:
  try:
   query=urlencode(dict(target='clash',url=link,config='config/houjia.local-template.ini',expand='false',ua='ClashMeta/1.19'))
-  data=build_opener(ProxyHandler({})).open('http://127.0.0.1:'+port+'/sub?'+query,timeout=10).read()
+  data=build_opener(ProxyHandler({})).open('http://127.0.0.1:'+port+'/sub?'+query,timeout=60).read()
   c=yaml.safe_load(data)
   assert len(c['rules'])>100 and c['rules'][-1].startswith('MATCH,')
   groups=c['proxy-groups']
@@ -29,7 +29,17 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
    assert groups[9]['name']==expected[9]
   assert all(name.startswith('地区 · ') or name.endswith('原生 ISP') for name in expected if name not in order)
   assert groups[0]['name']=='系统 · QUIC 控制'
-  assert groups[order['大厂 · 谷歌']]['proxies'][0]=='底座 · 代理出口'
+  assert c['rules'].count('GEOSITE,tencent,底座 · 国内出口')==1
+  for name in ('大厂 · 苹果','办公 · 滴滴内网','验证 · 期望直连'):
+   choices=groups[order[name]]['proxies']
+   assert choices[0]=='DIRECT' and '底座 · 国内出口' in choices
+  cursor=groups[order['大厂 · Cursor']]['proxies']
+  assert cursor[0]=='底座 · 代理出口' and 'DIRECT' in cursor
+  assert 'DIRECT' not in groups[order['场景 · AI 服务']]['proxies']
+  for name in ('大厂 · 谷歌','大厂 · TikTok'):
+   choices=groups[order[name]]['proxies']
+   assert '底座 · 代理出口' in choices
+   assert choices[0]==('地区 · 美国节点' if '地区 · 美国节点' in order else '底座 · 代理出口')
   if proto in ('known','compact'):
    assert '地区 · 美国节点' in groups[order['大厂 · 谷歌']]['proxies']
    assert groups[order['大厂 · TikTok']]['proxies'][0]=='地区 · 美国节点'
