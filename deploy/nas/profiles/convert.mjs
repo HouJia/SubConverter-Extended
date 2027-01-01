@@ -10,10 +10,12 @@ function registeredProviders() {
 }
 
 // The saved recipe only selects inputs. SubConverter returns the final YAML.
-export async function convert({edition, home, sources, nodes}, request = fetch, inventory = registeredProviders()) {
+export async function convert({edition, home, sources, nodes, homeOnly = false}, request = fetch, inventory = registeredProviders()) {
   if (!['work','home'].includes(edition) || (edition==='work') !== Boolean(home) ||
       !Array.isArray(sources) || !Array.isArray(nodes) || sources.length > 20 ||
-      nodes.length > 200 || (!sources.length && !nodes.length)) throw Error('invalid profile')
+      nodes.length > 200 || typeof homeOnly !== 'boolean' ||
+      (homeOnly && (edition !== 'work' || sources.length || nodes.length)) ||
+      (!homeOnly && !sources.length && !nodes.length)) throw Error('invalid profile')
   const inputs = []
   for (const source of new Set(sources)) {
     const url = new URL(source)
@@ -27,7 +29,7 @@ export async function convert({edition, home, sources, nodes}, request = fetch, 
   if (nodes.length) {
     for (const node of nodes) {
       if (!node.name || !node.server || !Number.isInteger(node.port) || node.port < 1 ||
-          node.port > 65535 || node.name==='国内 · 南方中转' || node['dialer-proxy'] ||
+          node.port > 65535 || node.name==='国内金域' || node['dialer-proxy'] ||
           node['routing-mark'] || node['interface-name'] ||
           !/^(ss|ssr|vmess|vless|trojan|hysteria2?|tuic|anytls|socks5|http|snell|wireguard)$/.test(node.type))
         throw Error('invalid node')
@@ -40,7 +42,7 @@ export async function convert({edition, home, sources, nodes}, request = fetch, 
     if (url.protocol!=='socks5:' || !url.hostname || !Number(url.port) || url.search ||
         url.hash || (url.pathname && url.pathname!=='/') || /[|\s]/.test(home))
       throw Error('invalid home')
-    inputs.push('socks://'+url.href.slice('socks5://'.length).replace(/\/$/,'')+'#'+encodeURIComponent('国内 · 南方中转'))
+    inputs.push('socks://'+url.href.slice('socks5://'.length).replace(/\/$/,'')+'#'+encodeURIComponent('国内金域'))
   }
   const params = new URLSearchParams({target:'clash',url:inputs.join('|'),
     config:'config/houjia.local-template.ini',expand:'false',list:'false'})

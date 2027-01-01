@@ -44,14 +44,15 @@ export function storage(root, digest, generate = convert) {
         if (personal) {
           const accounts = JSON.parse(readFileSync(root+'/accounts.json','utf8'))
           try {
-            const {edition,sources,nodes,home,alias=''} = JSON.parse(body)
+            const {edition,sources,nodes,home,homeOnly=false,alias=''} = JSON.parse(body)
             if (typeof alias !== 'string' || !/^[a-z][a-z0-9_-]{1,31}$/.test(alias) ||
                 !Object.hasOwn(accounts,alias)) return send(403)
             const id = alias
             const defaults = accounts[id]
             if (edition==='work' && !home && !defaults.home) return send(422)
             if (!Array.isArray(sources) || !Array.isArray(nodes) || typeof home !== 'string') return send(400)
-            body = JSON.stringify({edition,nodes,sources:sources.length || nodes.length ? sources : [defaults.source],
+            if (typeof homeOnly !== 'boolean' || homeOnly && (edition !== 'work' || sources.length || nodes.length)) return send(400)
+            body = JSON.stringify({edition,nodes,homeOnly,sources:homeOnly || sources.length || nodes.length ? sources : [defaults.source],
               home:edition === 'work' ? home || defaults.home : ''})
           } catch { return send(400) }
         }

@@ -1432,7 +1432,7 @@ static bool applyCountryGroups(YAML::Node root, const YAML::Node &known) {
   bool has_b = false;
   for (const auto &g : groups) {
     if (g["name"].Scalar() == us) pool = YAML::Clone(g);
-    if (g["name"].Scalar() == "底座 · 代理出口") has_b = true;
+    if (g["name"].Scalar() == "底座 · 海外代理") has_b = true;
   }
   if (!has_b || !pool.IsDefined() || !pool.IsMap()) return false;
   std::unordered_set<std::string> names;
@@ -1454,11 +1454,15 @@ static bool applyCountryGroups(YAML::Node root, const YAML::Node &known) {
       auto add = [&](const std::string &key) {
         if (seen.insert(key).second) choices.push_back(key);
       };
-      if (ps.size() && ps[0].Scalar() == us) add(preferred.Scalar());
+      if (ps.size() && ps[0].Scalar() == us)
+        add(preferred.Scalar() == "底座 · 海外代理" ? "REJECT" : preferred.Scalar());
       for (const auto &v : ps) {
         const auto key = v.Scalar();
         if (key == us) {
-          for (const auto &r : regions) add(r["name"].Scalar());
+          for (const auto &r : regions) {
+            if (r["name"].Scalar() != other || (name != "场景 · AI 服务" && name != "大厂 · Cursor"))
+              add(r["name"].Scalar());
+          }
         } else if (key != other) add(key);
       }
       g["proxies"] = choices;
@@ -1476,72 +1480,186 @@ static bool applyCountryGroups(YAML::Node root, const YAML::Node &known) {
   return true;
 }
 
-// The home SOCKS node is explicit in the input. Only A and B may select it.
-// The compact edition hides secondary groups, but keeps their rules active.
-static void applyEdition(YAML::Node root) {
+// Keep the verified region projection and expose standalone members to GLOBAL.
+static void applyEdition(YAML::Node root, const YAML::Node &known) {
   const YAML::Node view = root;
   const auto groups = view["proxy-groups"];
-  const auto nodes = view["proxies"];
-  bool compact = false;
-  std::unordered_set<std::string> inline_names;
+  if (!groups || !groups.IsSequence()) return;
+  const std::string relay = "国内金域";
+  const std::string domestic = "底座 · 国内直连";
+  const std::string overseas = "底座 · 海外代理";
+  const std::string best = "底座 · 自动最优";
+  const std::string us = "地区 · 美国节点";
+  const std::string other = "地区 · 其它国家";
+  const std::string ai = "场景 · AI 服务";
+  const std::string cursor = "大厂 · Cursor";
+  const std::string apple = "大厂 · Apple";
+  const std::string expected = "验证 · 期望代理";
+  const std::string direct = "验证 · 期望直连";
+  const std::string block = "系统 · 拦截";
+  const std::unordered_set<std::string> visible{
+      ai, cursor, expected, direct, "办公 · 滴滴内网", apple,
+      domestic, overseas, block, "系统 · 漏网之鱼", "场景 · 学术与数据"};
+  std::unordered_set<std::string> group_names;
+  for (const auto &g : groups) group_names.insert(g["name"].Scalar());
+  if (!group_names.count(overseas) || !group_names.count(best) ||
+      !group_names.count(ai) || !group_names.count(block)) return;
+
   std::string endpoint;
-  if (nodes && nodes.IsSequence()) {
-    for (const auto &p : nodes) {
-      inline_names.insert(p["name"].Scalar());
-      if (p["name"].Scalar() == "国内 · 南方中转" && p["type"].Scalar() == "socks5") {
-        compact = true;
+  std::vector<std::string> members;
+  std::unordered_set<std::string> member_names;
+  const auto proxies = view["proxies"];
+  if (proxies && proxies.IsSequence()) {
+    for (const auto &p : proxies) {
+      const std::string name = p["name"].Scalar();
+      if (name == relay && p["type"].Scalar() == "socks5")
         endpoint = p["server"].Scalar();
-      }
+      else if (name != relay && !group_names.count(name) && name != "DIRECT" &&
+               name != "REJECT" && name != "PASS" && name != "GLOBAL")
+        member_names.insert(name);
     }
   }
-  if (!groups || !groups.IsSequence()) return;
-  const std::unordered_set<std::string> visible{
-      "系统 · QUIC 控制", "场景 · AI 服务", "大厂 · Cursor", "验证 · 期望代理",
-      "验证 · 期望直连", "办公 · 滴滴内网", "大厂 · 苹果", "底座 · 国内出口",
-      "底座 · 代理出口", "底座 · 最优节点", "场景 · 即时通讯", "大厂 · 谷歌",
-      "系统 · 漏网之鱼"};
-  bool unified = false;
-  for (const auto &g : groups)
-    if (g["name"].Scalar() == "底座 · 代理出口") unified = true;
-  if (!unified) return;
+  const bool compact = !endpoint.empty();
+  const auto providers = view["proxy-providers"];
+  const bool solo = compact && member_names.empty() && (!providers || !providers.size());
+  if (compact && providers) {
+    for (const auto &entry : providers) {
+      YAML::Node provider = entry.second;
+      setClashBoolean(provider["health-check"]["enable"], false);
+    }
+  }
+
+  std::vector<std::string> regions;
+  YAML::Node result(YAML::NodeType::Sequence);
   for (YAML::Node g : groups) {
-    const auto name = g["name"].Scalar();
-    g["hidden"] = compact && !visible.count(name);
+    const std::string name = g["name"].Scalar();
+    const bool region = name.rfind("地区 · ", 0) == 0;
+    if (name == "GLOBAL" || (solo && region)) continue;
+    setClashBoolean(g["hidden"], compact && !visible.count(name));
     if (g["type"].Scalar() == "url-test") {
-      g["exclude-filter"] = "(?i)(海外用户专用|原生|isp|国内 · 南方中转)";
+      g["exclude-filter"] = "(?i)(海外用户专用|原生|isp|国内金域)";
       g["empty-fallback"] = "REJECT";
+      setClashBoolean(g["lazy"], true);
+      if (region) regions.push_back(name);
+      if (solo && name == best) {
+        g["type"] = "select";
+        g["proxies"] = YAML::Node(YAML::NodeType::Sequence);
+        g["proxies"].push_back("REJECT");
+        g.remove("url");
+        g.remove("interval");
+        g.remove("tolerance");
+        g.remove("lazy");
+        g.remove("filter");
+        g.remove("exclude-filter");
+        g.remove("empty-fallback");
+      }
+      if (name == best && g["proxies"]) {
+        for (const auto &p : g["proxies"]) {
+          if (member_names.count(p.Scalar())) members.push_back(p.Scalar());
+        }
+      }
+      result.push_back(g);
       continue;
     }
-    if (name == "系统 · QUIC 控制") continue;
+
     const auto options = static_cast<const YAML::Node &>(g)["proxies"];
-    if (!options || !options.IsSequence()) continue;
-    const bool entry = name == "底座 · 国内出口" || name == "底座 · 代理出口";
-    YAML::Node choices(YAML::NodeType::Sequence);
-    if (compact && entry) choices.push_back("国内 · 南方中转");
-    // Inline nodes may precede fixed policy choices. Keep the template's
-    // first policy as the default for both flat nodes and HTTP providers.
-    YAML::Node inline_nodes(YAML::NodeType::Sequence);
-    for (const auto &v : options) {
-      if (v.Scalar() == "国内 · 南方中转") continue;
-      if (inline_names.count(v.Scalar())) inline_nodes.push_back(v.Scalar());
-      else choices.push_back(v.Scalar());
+    if (!options || !options.IsSequence()) {
+      result.push_back(g);
+      continue;
     }
-    for (const auto &v : inline_nodes) choices.push_back(v.Scalar());
+    YAML::Node choices(YAML::NodeType::Sequence);
+    std::unordered_set<std::string> seen;
+    auto add = [&](const std::string &key) {
+      if (seen.insert(key).second) choices.push_back(key);
+    };
+    const bool prefer_relay = compact && (name == domestic || name == overseas ||
+                                         name == ai || name == cursor || name == apple);
+    if (prefer_relay) add(relay);
+    if (!compact && (name == ai || name == cursor) && !group_names.count(us) &&
+        (!known || !known["preferred"] || known["preferred"].Scalar() == "REJECT"))
+      add("REJECT");
+    // Empty URL tests are pruned before the edition is applied. Preserve
+    // the policy reference even when the only overseas outcome is REJECT.
+    if (solo && (name == expected || name == overseas)) add(best);
+    bool rejected = false;
+    std::vector<std::string> singles;
+    for (const auto &v : options) {
+      const std::string key = v.Scalar();
+      if (key == relay || (solo && key.rfind("地区 · ", 0) == 0)) continue;
+      if ((name == ai || name == cursor) && key == other) continue;
+      if (key == "REJECT" && !prefer_relay && choices.size() == 0 &&
+          (name == ai || name == cursor)) {
+        add(key);
+        continue;
+      }
+      if (key == "REJECT" && name != block && name != "系统 · WebRTC" &&
+          name != "系统 · 广告拦截" && name != "系统 · 应用遥测净化") {
+        rejected = true;
+        continue;
+      }
+      if (member_names.count(key)) {
+        singles.push_back(key);
+        continue;
+      }
+      add(key);
+      if (compact && (name == expected || name == direct || name == block) &&
+          key == "DIRECT") add(relay);
+      if (solo && key == "DIRECT" && (name == domestic || name == direct || name == block))
+        add(best);
+    }
+
+    for (const auto &key : singles) add(key);
+    if (rejected || !choices.size()) add("REJECT");
     g["proxies"] = choices;
-    g["filter"] = "(?i)^(?!.*(海外用户专用|原生|isp)).*$";
+    if (static_cast<const YAML::Node &>(g)["use"]) {
+      g["filter"] = "(?i)^(?!.*(海外用户专用|原生|isp|国内金域)).*$";
+      g["empty-fallback"] = "REJECT";
+    }
+    result.push_back(g);
   }
-  if (!compact || endpoint.empty()) return;
+
+  YAML::Node global;
+  global["name"] = "GLOBAL";
+  global["type"] = "select";
+  auto choices = global["proxies"];
+  choices.push_back(best);
+  if (compact) choices.push_back(relay);
+  for (const auto &region : regions) choices.push_back(region);
+  for (const auto &name : members) choices.push_back(name);
+  choices.push_back("REJECT");
+  if (known && known["members"] && providers && providers.size() == 1) {
+    // Restrict the live provider to the same verified, eligible inventory.
+    global["use"].push_back(providers.begin()->first.Scalar());
+    global["filter"] = "(?i)^(?!.*(海外用户专用|原生|isp|国内金域)).*$";
+  }
+  result.push_back(global);
+  root["proxy-groups"] = result;
+
   const auto rules = view["rules"];
   if (!rules || !rules.IsSequence()) return;
-  const auto rule = endpoint.find(':') != std::string::npos
-      ? "IP-CIDR6," + endpoint + "/128,DIRECT,no-resolve"
-      : endpoint.find_first_not_of("0123456789.") == std::string::npos
-            ? "IP-CIDR," + endpoint + "/32,DIRECT,no-resolve"
-            : "DOMAIN," + endpoint + ",DIRECT";
   YAML::Node updated(YAML::NodeType::Sequence);
-  for (size_t i = 0; i < rules.size(); ++i) {
-    if (i == 4) updated.push_back(rule);
-    updated.push_back(rules[i].Scalar());
+  std::unordered_set<std::string> protected_rules;
+  auto protect = [&](const std::string &server) {
+    if (server.empty()) return;
+    const auto rule = server.find(':') != std::string::npos
+        ? "IP-CIDR6," + server + "/128,DIRECT,no-resolve"
+        : server.find_first_not_of("0123456789.") == std::string::npos
+              ? "IP-CIDR," + server + "/32,DIRECT,no-resolve"
+              : "DOMAIN," + server + ",DIRECT";
+    if (protected_rules.insert(rule).second) updated.push_back(rule);
+  };
+  if (proxies) {
+    for (const auto &node : proxies) {
+      if (node["server"] && node["server"].IsScalar()) protect(node["server"].Scalar());
+    }
+  }
+  if (known && known["endpoints"] && known["endpoints"].IsSequence()) {
+    for (const auto &server : known["endpoints"]) {
+      if (server.IsScalar()) protect(server.Scalar());
+    }
+  }
+  for (const auto &rule : rules) {
+    if (!protected_rules.count(rule.Scalar())) updated.push_back(rule.Scalar());
   }
   root["rules"] = updated;
 }
@@ -1550,13 +1668,12 @@ static void applyEdition(YAML::Node root) {
 // Only accept a trusted local snapshot for this exact source and filter.
 // Run after rule expansion so a named rule target or relay hop is never lost.
 static void pruneInventory(YAML::Node root, const extra_settings &ext,
-                           const std::string &additional_rules) {
+                           const std::string &additional_rules, YAML::Node &known) {
   if (!ext.clash_new_field_name || ext.providers.size() > 1)
     return;
   const YAML::Node view = root;
   const auto groups = view["proxy-groups"];
   if (!groups || !groups.IsSequence()) return;
-  YAML::Node known;
   if (!ext.providers.empty()) {
     try {
       std::ifstream in("/run/subconverter/inventory.json");
@@ -1641,8 +1758,9 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   populateClashConfig(nodes, yamlnode, extra_proxy_group, clashR, ext, base_conf);
 
   const auto dump_document = [&](const std::string &additional = "") {
-    pruneInventory(yamlnode, ext, additional);
-    if (ext.clash_new_field_name && !ext.clash_script) applyEdition(yamlnode);
+    YAML::Node known;
+    pruneInventory(yamlnode, ext, additional, known);
+    if (ext.clash_new_field_name && !ext.clash_script) applyEdition(yamlnode, known);
     // Reorder whole nodes. Textual insertion can match a nested key or a
     // string value and loses providers when a template has no groups.
     const YAML::Node &root = yamlnode;

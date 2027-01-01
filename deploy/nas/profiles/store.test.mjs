@@ -10,6 +10,11 @@ async function fixture(input) {
   const args=new URL(url).searchParams
   const [source,entry]=args.get('url').split('|')
   const output={'proxy-providers':{base:{url:source}},'proxy-groups':[],rules:['MATCH,DIRECT']}
+  if(input.homeOnly) {
+    assert.equal(input.sources.length,0)
+    delete output['proxy-providers']
+    output.proxies=[{server:new URL(source).hostname}]
+  }
   if(entry) output.proxies=[{server:new URL(entry).hostname}]
   return new Response('proxy-groups: []\nrules: [MATCH]\n#'+JSON.stringify(output))
  })
@@ -68,5 +73,15 @@ test('同源简称直达，拒绝空值与未知账号，重发不改旧地址',
    assert.equal(Object.values(profile['proxy-providers'])[0].url,sources[0]||'https://example.org/default')
   }
   assert.equal(keys.size,6)
+  const submitSolo=body=>fetch(url,{method:'POST',headers,body:JSON.stringify({
+    alias:'alpha',edition:'work',home:'',nodes:[],sources:[],homeOnly:true,...body
+  })})
+  const solo=await submitSolo({})
+  assert.equal(solo.status,201)
+  const profile=load(await (await fetch(url+await solo.text())).text())
+  assert.equal(profile.proxies[0].server,'home.example')
+  assert.equal(profile['proxy-providers'],undefined)
+  assert.equal((await submitSolo({edition:'home'})).status,400)
+  assert.equal((await submitSolo({sources:['https://example.org/extra']})).status,400)
  }finally{server.close();rmSync(root,{recursive:true})}
 })

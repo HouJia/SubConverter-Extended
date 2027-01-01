@@ -7,7 +7,7 @@ inventory=$(mktemp)
 python3 - "$inventory" <<'PYTHON'
 import json,sys
 known={'regions':[{'name':'地区 · 美国节点','filter':'^(?:美国一|美国二)$'}],
-       'preferred':'地区 · 美国节点'}
+       'preferred':'地区 · 美国节点','members':['美国一','美国二']}
 json.dump({'https://example.org/known':known},open(sys.argv[1],'w'),ensure_ascii=False)
 PYTHON
 chmod 644 "$inventory"

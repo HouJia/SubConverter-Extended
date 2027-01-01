@@ -1,7 +1,7 @@
-const B = '底座 · 代理出口'
+const B = 'REJECT'
 const US = '地区 · 美国节点'
 const OTHER = '地区 · 其它国家'
-const excluded = /海外用户专用|原生|isp|国内 · 南方中转/i
+const excluded = /海外用户专用|原生|isp|国内金域/i
 const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const countryNames = new Intl.DisplayNames('zh-CN', {type:'region', fallback:'none'})
 const english = new Intl.DisplayNames('en', {type:'region', fallback:'none'})
@@ -48,5 +48,5 @@ export function countryGroups(names) {
   const output = groups.map(({name, members}) => ({
     name, filter: '^(?:' + members.map(escape).join('|') + ')$'
   }))
-  return {preferred, regions: output}
+  return {preferred, regions: output, members: [...byCountry.values()].flat()}
 }
