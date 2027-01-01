@@ -1417,12 +1417,132 @@ void populateClashConfig(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
 
 } // namespace
 
+// A verified subscription snapshot supplies the same region projection used
+// by the profile service. Keep the original provider, filters and health checks.
+static bool applyCountryGroups(YAML::Node root, const YAML::Node &known) {
+  const auto regions = known["regions"];
+  const auto preferred = known["preferred"];
+  if (!regions || !regions.IsSequence() || !preferred || !preferred.IsScalar())
+    return false;
+  const YAML::Node view = root;
+  const auto groups = view["proxy-groups"];
+  const std::string us = "地区 · 美国节点";
+  const std::string other = "地区 · 其它国家";
+  YAML::Node pool;
+  bool has_b = false;
+  for (const auto &g : groups) {
+    if (g["name"].Scalar() == us) pool = YAML::Clone(g);
+    if (g["name"].Scalar() == "底座 · B 组") has_b = true;
+  }
+  if (!has_b || !pool.IsDefined() || !pool.IsMap()) return false;
+  std::unordered_set<std::string> names;
+  for (const auto &r : regions) {
+    if (!r.IsMap() || !r["name"].IsScalar() || !r["filter"].IsScalar() ||
+        r["name"].Scalar().rfind("地区 · ", 0) != 0 ||
+        !names.insert(r["name"].Scalar()).second)
+      return false;
+  }
+  YAML::Node result(YAML::NodeType::Sequence);
+  for (const auto &item : groups) {
+    const std::string name = item["name"].Scalar();
+    if (name == us || name == other) continue;
+    auto g = YAML::Clone(item);
+    const auto ps = item["proxies"];
+    if (ps && ps.IsSequence()) {
+      YAML::Node choices(YAML::NodeType::Sequence);
+      std::unordered_set<std::string> seen;
+      auto add = [&](const std::string &key) {
+        if (seen.insert(key).second) choices.push_back(key);
+      };
+      if (ps.size() && ps[0].Scalar() == us) add(preferred.Scalar());
+      for (const auto &v : ps) {
+        const auto key = v.Scalar();
+        if (key == us) {
+          for (const auto &r : regions) add(r["name"].Scalar());
+        } else if (key != other) add(key);
+      }
+      g["proxies"] = choices;
+    }
+    result.push_back(g);
+  }
+  for (const auto &r : regions) {
+    auto region = YAML::Clone(pool);
+    region["name"] = r["name"].Scalar();
+    region["filter"] = r["filter"].Scalar();
+    if (r["icon"] && r["icon"].IsScalar()) region["icon"] = r["icon"].Scalar();
+    result.push_back(region);
+  }
+  root["proxy-groups"] = result;
+  return true;
+}
+
+// The home SOCKS node is explicit in the input. Only A and B may select it.
+// The compact edition hides secondary groups, but keeps their rules active.
+static void applyEdition(YAML::Node root) {
+  const YAML::Node view = root;
+  const auto groups = view["proxy-groups"];
+  const auto nodes = view["proxies"];
+  bool compact = false;
+  std::string endpoint;
+  if (nodes && nodes.IsSequence()) {
+    for (const auto &p : nodes) {
+      if (p["name"].Scalar() == "旁路由" && p["type"].Scalar() == "socks5") {
+        compact = true;
+        endpoint = p["server"].Scalar();
+      }
+    }
+  }
+  if (!groups || !groups.IsSequence()) return;
+  const std::unordered_set<std::string> visible{
+      "系统 · QUIC 控制", "场景 · AI 服务", "大厂 · Cursor", "验证 · 期望代理",
+      "验证 · 期望直连", "办公 · 滴滴内网", "大厂 · 苹果", "底座 · A 组",
+      "底座 · B 组", "底座 · 最优节点", "场景 · 即时通讯", "大厂 · 谷歌",
+      "系统 · 漏网之鱼"};
+  bool unified = false;
+  for (const auto &g : groups)
+    if (g["name"].Scalar() == "底座 · B 组") unified = true;
+  if (!unified) return;
+  for (YAML::Node g : groups) {
+    const auto name = g["name"].Scalar();
+    g["hidden"] = compact && !visible.count(name);
+    if (g["type"].Scalar() == "url-test") {
+      g["exclude-filter"] = "(?i)(海外用户专用|原生|isp|旁路由)";
+      g["empty-fallback"] = "REJECT";
+      continue;
+    }
+    if (name == "系统 · QUIC 控制") continue;
+    const auto options = static_cast<const YAML::Node &>(g)["proxies"];
+    if (!options || !options.IsSequence()) continue;
+    const bool entry = name == "底座 · A 组" || name == "底座 · B 组";
+    YAML::Node choices(YAML::NodeType::Sequence);
+    if (compact && entry) choices.push_back("旁路由");
+    for (const auto &v : options)
+      if (v.Scalar() != "旁路由") choices.push_back(v.Scalar());
+    g["proxies"] = choices;
+    g["filter"] = "(?i)^(?!.*(海外用户专用|原生|isp)).*$";
+  }
+  if (!compact || endpoint.empty()) return;
+  const auto rules = view["rules"];
+  if (!rules || !rules.IsSequence()) return;
+  const auto rule = endpoint.find(':') != std::string::npos
+      ? "IP-CIDR6," + endpoint + "/128,DIRECT,no-resolve"
+      : endpoint.find_first_not_of("0123456789.") == std::string::npos
+            ? "IP-CIDR," + endpoint + "/32,DIRECT,no-resolve"
+            : "DOMAIN," + endpoint + ",DIRECT";
+  YAML::Node updated(YAML::NodeType::Sequence);
+  for (size_t i = 0; i < rules.size(); ++i) {
+    if (i == 4) updated.push_back(rule);
+    updated.push_back(rules[i].Scalar());
+  }
+  root["rules"] = updated;
+}
+
 // A lazy provider with no downloaded members is not evidence of emptiness.
 // Only accept a trusted local snapshot for this exact source and filter.
 // Run after rule expansion so a named rule target or relay hop is never lost.
 static void pruneInventory(YAML::Node root, const extra_settings &ext,
                            const std::string &additional_rules) {
-  if (!ext.clash_new_field_name || ext.clash_script || ext.providers.size() > 1)
+  if (!ext.clash_new_field_name || ext.providers.size() > 1)
     return;
   const YAML::Node view = root;
   const auto groups = view["proxy-groups"];
@@ -1436,6 +1556,7 @@ static void pruneInventory(YAML::Node root, const extra_settings &ext,
       const auto &provider = ext.providers.front();
       if (!inventory[provider.url].IsMap()) return;
       known = inventory[provider.url];
+      if (applyCountryGroups(root, known)) return;
     } catch (const YAML::Exception &) { return; }
   }
   std::unordered_set<std::string> drop;
@@ -1512,6 +1633,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
 
   const auto dump_document = [&](const std::string &additional = "") {
     pruneInventory(yamlnode, ext, additional);
+    if (ext.clash_new_field_name && !ext.clash_script) applyEdition(yamlnode);
     // Reorder whole nodes. Textual insertion can match a nested key or a
     // string value and loses providers when a template has no groups.
     const YAML::Node &root = yamlnode;
