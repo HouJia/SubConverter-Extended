@@ -3,10 +3,14 @@ title: 修改记录
 description: 本仓定制修改与验证记录。
 category: projects
 created: 2026-10-27 09:29:51 CST (UTC+8)
-updated: 2027-01-01 11:29:53 CST (UTC+8)
+updated: 2027-01-01 11:39:50 CST (UTC+8)
 ---
 
 # 修改记录
+
+## 2027-01-01 11:39:50 CST (UTC+8)
+
+同步谷歌的默认代理出口并保留美国节点选项。
 
 ## 2027-01-01 11:29:53 CST (UTC+8)
 

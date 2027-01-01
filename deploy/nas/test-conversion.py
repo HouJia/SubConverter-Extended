@@ -29,6 +29,10 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
    assert groups[9]['name']==expected[9]
   assert all(name.startswith('地区 · ') or name.endswith('原生 ISP') for name in expected if name not in order)
   assert groups[0]['name']=='系统 · QUIC 控制'
+  assert groups[order['大厂 · 谷歌']]['proxies'][0]=='底座 · 代理出口'
+  if proto in ('known','compact'):
+   assert '地区 · 美国节点' in groups[order['大厂 · 谷歌']]['proxies']
+   assert groups[order['大厂 · TikTok']]['proxies'][0]=='地区 · 美国节点'
   assert c['rules'][-1]=='MATCH,系统 · 漏网之鱼'
   assert 'DIRECT' not in groups[8].get('proxies',[])
   assert '底座 · 国内出口' not in groups[8].get('proxies',[])

@@ -1483,9 +1483,11 @@ static void applyEdition(YAML::Node root) {
   const auto groups = view["proxy-groups"];
   const auto nodes = view["proxies"];
   bool compact = false;
+  std::unordered_set<std::string> inline_names;
   std::string endpoint;
   if (nodes && nodes.IsSequence()) {
     for (const auto &p : nodes) {
+      inline_names.insert(p["name"].Scalar());
       if (p["name"].Scalar() == "旁路由" && p["type"].Scalar() == "socks5") {
         compact = true;
         endpoint = p["server"].Scalar();
@@ -1516,8 +1518,15 @@ static void applyEdition(YAML::Node root) {
     const bool entry = name == "底座 · 国内出口" || name == "底座 · 代理出口";
     YAML::Node choices(YAML::NodeType::Sequence);
     if (compact && entry) choices.push_back("旁路由");
-    for (const auto &v : options)
-      if (v.Scalar() != "旁路由") choices.push_back(v.Scalar());
+    // Inline nodes may precede fixed policy choices. Keep the template's
+    // first policy as the default for both flat nodes and HTTP providers.
+    YAML::Node inline_nodes(YAML::NodeType::Sequence);
+    for (const auto &v : options) {
+      if (v.Scalar() == "旁路由") continue;
+      if (inline_names.count(v.Scalar())) inline_nodes.push_back(v.Scalar());
+      else choices.push_back(v.Scalar());
+    }
+    for (const auto &v : inline_nodes) choices.push_back(v.Scalar());
     g["proxies"] = choices;
     g["filter"] = "(?i)^(?!.*(海外用户专用|原生|isp)).*$";
   }
