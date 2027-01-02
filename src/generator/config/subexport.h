@@ -156,6 +156,8 @@ struct extra_settings {
   bool use_proxy_provider = true;       // 默认启用 proxy-provider 模式
   bool provider_proxy_direct = kDefaultProxyProviderDirect;
   std::string provider_health_check_url;
+  std::string profile_inventory;
+  std::string profile_edition;
   std::vector<ProxyProvider> providers; // provider 列表
   std::vector<QuanXServerRemote> quanx_server_remotes;
   std::vector<SurgePolicyPathResource> surge_policy_paths;

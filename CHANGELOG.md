@@ -3,10 +3,14 @@ title: 修改记录
 description: 本仓定制修改与验证记录。
 category: projects
 created: 2026-10-27 09:29:51 CST (UTC+8)
-updated: 2027-01-02 14:03:19 CST (UTC+8)
+updated: 2027-01-02 15:50:37 CST (UTC+8)
 ---
 
 # 修改记录
+
+## 2027-01-02 15:50:37 CST (UTC+8)
+
+按当前来源重新生成国家组，支持多源、独立家庭节点与普通 SOCKS5 分享链接。增加独立授权的回读、预览、版本检查和原址更新。补充 sing-box、Xray 和 Shadowrocket 输出。
 
 ## 2027-01-02 14:03:19 CST (UTC+8)
 

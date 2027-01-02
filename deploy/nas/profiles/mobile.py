@@ -44,7 +44,7 @@ for n in ([home] if home else []) + hy:
 for n in hy:
     if n['obfs'] != 'salamander' or n['alpn'] != ['h3'] or not n['name'].startswith('nlg-美国-'):
         raise ValueError('unsupported HY2')
-if set(cfg.get('proxy-providers', {})) != ({'订阅 · NLG 节点'} if nodes else set()):
+if len(cfg.get('proxy-providers', {})) != int(bool(nodes)):
     raise ValueError('unexpected provider')
 
 def save(name, body):
@@ -148,7 +148,10 @@ def textapp(q):
         text.append(','.join([types[typ], value, target]))
     text.append(('final' if q else 'FINAL') + ',' + CATCH)
     save(('QuantumultX' if q else 'Loon') + '.conf', '\n'.join(text) + '\n')
-if request['format'] == 'egern':
+if request['format'] in ('singbox','xray'):
+    from cores import core
+    print(json.dumps(core(request['format'], nodes, home, cfg, mobile), ensure_ascii=False))
+elif request['format'] == 'egern':
     egern()
 else:
     textapp(request['format'] == 'quanx')

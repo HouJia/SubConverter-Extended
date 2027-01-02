@@ -81,7 +81,7 @@ test('同源简称直达，拒绝空值与未知账号，重发不改旧地址',
   const profile=load(await (await fetch(url+await solo.text())).text())
   assert.equal(profile.proxies[0].server,'home.example')
   assert.equal(profile['proxy-providers'],undefined)
-  assert.equal((await submitSolo({edition:'home'})).status,400)
+  assert.equal((await submitSolo({edition:'home',includeHome:true})).status,201)
   assert.equal((await submitSolo({sources:['https://example.org/extra']})).status,400)
  }finally{server.close();rmSync(root,{recursive:true})}
 })
@@ -119,4 +119,33 @@ test('手机订阅只保存输入，三种格式各自刷新，旧路径关闭',
   assert.equal((await submit({format:'loon',sources:['https://example.org/unregistered']})).status,403)
   assert.equal((await submit({format:'unknown'})).status,400)
  } finally {server.close();rmSync(root,{recursive:true})}
+})
+
+test('编辑需要独立授权，预览不改记录，提交后同一地址读取新版',async()=>{
+ const root=mkdtempSync(tmpdir()+'/profiles-')
+ const authorization='Bearer editor'
+ const digest=createHash('sha256').update(authorization).digest('hex')
+ const server=storage(root,'0'.repeat(64),async data=>{
+   if (data.home.includes('invalid')) throw Error('invalid')
+   return JSON.stringify(data)
+ },digest)
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+ try {
+   const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'
+   const headers={authorization,'content-type':'application/json','sec-fetch-site':'same-origin'}
+   const body={edition:'home',homeOnly:true,includeHome:true,home:'socks5://one.example:1080',sources:[],nodes:[]}
+   const post=(path, data, method='POST')=>fetch(path,{method,headers,body:JSON.stringify(data)})
+   const file=url+await (await post(url,body)).text()
+   assert.equal((await fetch(file+'/edit',{method:'POST'})).status,403)
+   const original=await (await post(file+'/edit',{})).json()
+   headers['if-match']=original.revision
+   body.home='socks5://two.example:1080'
+   assert.equal((await post(file+'/preview',body)).status,200)
+   assert.deepEqual(await (await fetch(file)).json(),original.input)
+   assert.equal((await post(file,{...body,home:'invalid'},'PUT')).status,422)
+   assert.deepEqual(await (await fetch(file)).json(),original.input)
+   assert.equal((await post(file,body,'PUT')).status,200)
+   assert.equal((await post(file,body,'PUT')).status,409)
+   assert.equal((await (await fetch(file)).json()).home,body.home)
+ } finally { server.close();rmSync(root,{recursive:true}) }
 })

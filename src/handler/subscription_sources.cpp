@@ -12,6 +12,7 @@
 #include "parser/subscription_userinfo.h"
 #include "script/script_quickjs.h"
 #include "utils/file.h"
+#include "utils/base64/base64.h"
 #include "utils/logger.h"
 #include "utils/md5/md5_interface.h"
 #include "utils/network.h"
@@ -829,6 +830,15 @@ SubStageResponse processSubscriptionNodes(
       policy.provider_headers;
   ProxyPolicy &proxy = policy.subscription_proxy;
   extra_settings &ext = policy.generator;
+
+  // Only the local profile service can supply a per-request projection.
+  const auto edition = request.headers.find("X-Profile-Edition");
+  if (request.remote_addr == "127.0.0.1" && edition != request.headers.end())
+    ext.profile_edition = edition->second;
+  const auto snapshot = request.headers.find("X-Profile-Inventory");
+  if (request.remote_addr == "127.0.0.1" && snapshot != request.headers.end() &&
+      snapshot->second.size() <= 32768)
+    ext.profile_inventory = base64Decode(snapshot->second);
 
   string_array urls;
   std::vector<Proxy> &nodes = state.nodes;

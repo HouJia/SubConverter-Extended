@@ -16,6 +16,10 @@
 | /subapi/profiles/v1/ | 网关直接转发至转换器 18531。输入保存在 /var/lib/subconverter/profiles，读取时由后端调用内部 /sub 并按客户端生成。 |
 | /terminal-profile/ | 外层网关从独立发布目录提供已验收的静态 YAML。终端维护工具负责发布和回退。 |
 
+动态订阅保存输入。每次下载重新读取订阅源，按实际节点生成国家组。多来源按名称合并，重复节点名、缺少来源、无法导出的节点均拒绝发布。家庭 SOCKS5 由独立字段指定。主输入框里的 socks5:// 与 socks:// 都表示普通节点。
+
+编辑密钥的 Bearer 摘要只读挂载在 /run/subconverter/editor.sha256。编辑接口仅接受同源 JSON，POST 地址加 /edit 读取输入及版本，POST 加 /preview 预览，PUT 原地址带 If-Match 提交。成功后同一地址返回新配置，失败保留原记录。下载地址本身没有编辑权限。
+
 网关使用 [专属路由](deploy/nas/profiles/gateway.conf)，只在 HTTPS 站点启用。加入转换器专用 Docker 网络，保持 18531 无宿主端口映射。日志映射只记录固定标签。容器只读挂载 /etc/subconverter/publish.sha256 和 /run/subconverter，后者含 inventory.json 与 geosite.dat。入口记录目录需由 UID 101 读写。密钥、节点和订阅记录均留在运行环境。
 
 移动端精简版的 format 为 quanx、loon 或 egern。可选 includeHome 和 homeOnly。当前已登记的节点源使用两条 HY2，VLESS 尚未验证，遇到不同拓扑拒绝发布。不能把私有成品或节点数据加入镜像。更新时先核验新地址、节点轮换、旧路径关闭和日志脱敏。

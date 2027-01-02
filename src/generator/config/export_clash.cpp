@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <map>
 #include <unordered_set>
 #include <functional>
 #include <limits>
@@ -1481,7 +1482,7 @@ static bool applyCountryGroups(YAML::Node root, const YAML::Node &known) {
 }
 
 // Keep the verified region projection and expose standalone members to GLOBAL.
-static void applyEdition(YAML::Node root, const YAML::Node &known) {
+static void applyEdition(YAML::Node root, const YAML::Node &known, const std::string &edition) {
   const YAML::Node view = root;
   const auto groups = view["proxy-groups"];
   if (!groups || !groups.IsSequence()) return;
@@ -1519,9 +1520,10 @@ static void applyEdition(YAML::Node root, const YAML::Node &known) {
         member_names.insert(name);
     }
   }
-  const bool compact = !endpoint.empty();
+  const bool has_relay = !endpoint.empty();
+  const bool compact = edition.empty() ? has_relay : edition == "work";
   const auto providers = view["proxy-providers"];
-  const bool solo = compact && member_names.empty() && (!providers || !providers.size());
+  const bool solo = has_relay && member_names.empty() && (!providers || !providers.size());
   if (compact && providers) {
     for (const auto &entry : providers) {
       YAML::Node provider = entry.second;
@@ -1572,7 +1574,7 @@ static void applyEdition(YAML::Node root, const YAML::Node &known) {
     auto add = [&](const std::string &key) {
       if (seen.insert(key).second) choices.push_back(key);
     };
-    const bool prefer_relay = compact && (name == domestic || name == overseas ||
+    const bool prefer_relay = has_relay && (compact || solo) && (name == domestic || name == overseas ||
                                          name == ai || name == cursor || name == apple);
     if (prefer_relay) add(relay);
     if (!compact && (name == ai || name == cursor) && !group_names.count(us) &&
@@ -1602,12 +1604,14 @@ static void applyEdition(YAML::Node root, const YAML::Node &known) {
         continue;
       }
       add(key);
-      if (compact && (name == expected || name == direct || name == block) &&
+      if (has_relay && (name == expected || name == direct || name == block) &&
           key == "DIRECT") add(relay);
       if (solo && key == "DIRECT" && (name == domestic || name == direct || name == block))
         add(best);
     }
 
+    if (has_relay && !prefer_relay && (name == ai || name == cursor || name == apple ||
+        name == domestic || name == overseas)) add(relay);
     for (const auto &key : singles) add(key);
     if (rejected || !choices.size()) add("REJECT");
     g["proxies"] = choices;
@@ -1623,13 +1627,13 @@ static void applyEdition(YAML::Node root, const YAML::Node &known) {
   global["type"] = "select";
   auto choices = global["proxies"];
   choices.push_back(best);
-  if (compact) choices.push_back(relay);
+  if (has_relay) choices.push_back(relay);
   for (const auto &region : regions) choices.push_back(region);
   for (const auto &name : members) choices.push_back(name);
   choices.push_back("REJECT");
-  if (known && known["members"] && providers && providers.size() == 1) {
+  if (known && known["members"] && providers && providers.size()) {
     // Restrict the live provider to the same verified, eligible inventory.
-    global["use"].push_back(providers.begin()->first.Scalar());
+    for (const auto &provider : providers) global["use"].push_back(provider.first.Scalar());
     global["filter"] = "(?i)^(?!.*(海外用户专用|原生|isp|国内金域)).*$";
   }
   result.push_back(global);
@@ -1669,19 +1673,59 @@ static void applyEdition(YAML::Node root, const YAML::Node &known) {
 // Run after rule expansion so a named rule target or relay hop is never lost.
 static void pruneInventory(YAML::Node root, const extra_settings &ext,
                            const std::string &additional_rules, YAML::Node &known) {
-  if (!ext.clash_new_field_name || ext.providers.size() > 1)
+  if (!ext.clash_new_field_name)
     return;
   const YAML::Node view = root;
   const auto groups = view["proxy-groups"];
   if (!groups || !groups.IsSequence()) return;
   if (!ext.providers.empty()) {
     try {
-      std::ifstream in("/run/subconverter/inventory.json");
-      if (!in) return;
-      auto inventory = YAML::Load(in);
-      const auto &provider = ext.providers.front();
-      if (!inventory[provider.url].IsMap()) return;
-      known = inventory[provider.url];
+      if (!ext.profile_inventory.empty()) {
+        known = YAML::Load(ext.profile_inventory);
+      } else {
+        std::ifstream in("/run/subconverter/inventory.json");
+        if (!in) return;
+        const auto inventory = YAML::Load(in);
+        if (ext.providers.size() == 1) {
+          const auto &provider = ext.providers.front();
+          if (!inventory[provider.url].IsMap()) return;
+          known = inventory[provider.url];
+        } else {
+          // A direct /sub request has no live snapshot. Only combine complete
+          // registered inventories, never infer emptiness from a missing source.
+          YAML::Node merged;
+          std::map<std::string, std::vector<std::string>> filters;
+          std::unordered_set<std::string> members, endpoints;
+          for (const auto &provider : ext.providers) {
+            const auto item = inventory[provider.url];
+            if (!item.IsMap() || !item["members"].IsSequence() ||
+                !item["regions"].IsSequence()) return;
+            for (const auto &member : item["members"])
+              if (members.insert(member.Scalar()).second)
+                merged["members"].push_back(member.Scalar());
+            for (const auto &server : item["endpoints"])
+              if (endpoints.insert(server.Scalar()).second)
+                merged["endpoints"].push_back(server.Scalar());
+            for (const auto &region : item["regions"])
+              filters[region["name"].Scalar()].push_back(region["filter"].Scalar());
+          }
+          merged["regions"] = YAML::Node(YAML::NodeType::Sequence);
+          merged["preferred"] = "REJECT";
+          for (const auto &[name, expressions] : filters) {
+            YAML::Node group;
+            group["name"] = name;
+            std::string pattern;
+            for (const auto &expr : expressions) {
+              if (!pattern.empty()) pattern += "|";
+              pattern += "(?:" + expr + ")";
+            }
+            group["filter"] = pattern;
+            merged["regions"].push_back(group);
+            if (name == "地区 · 美国节点") merged["preferred"] = name;
+          }
+          known = merged;
+        }
+      }
       if (applyCountryGroups(root, known)) return;
     } catch (const YAML::Exception &) { return; }
   }
@@ -1760,7 +1804,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   const auto dump_document = [&](const std::string &additional = "") {
     YAML::Node known;
     pruneInventory(yamlnode, ext, additional, known);
-    if (ext.clash_new_field_name && !ext.clash_script) applyEdition(yamlnode, known);
+    if (ext.clash_new_field_name && !ext.clash_script) applyEdition(yamlnode, known, ext.profile_edition);
     // Reorder whole nodes. Textual insertion can match a nested key or a
     // string value and loses providers when a template has no groups.
     const YAML::Node &root = yamlnode;

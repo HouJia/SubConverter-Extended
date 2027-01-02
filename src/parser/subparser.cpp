@@ -78,6 +78,8 @@ void explode(const std::string &link, Proxy &node) {
         explodeVmess(link, node);
     else if (startsWith(link, "ss://"))
         explodeSS(link, node);
+    else if (startsWith(link, "socks5://"))
+        explodeSocks("socks://" + link.substr(9), node);
     else if (startsWith(link, "socks://") || startsWith(link, "https://t.me/socks") ||
              startsWith(link, "tg://socks"))
         explodeSocks(link, node);
