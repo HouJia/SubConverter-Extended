@@ -9,7 +9,7 @@ COPY --from=node /usr/lib/libgcc_s.so.1 /usr/lib/
 # Alpine services use musl. Only start-subconverter sets the glibc search path.
 ENV LD_LIBRARY_PATH=""
 RUN python3 -B -c "import yaml" && node --version
-COPY deploy/nas/profiles/edit.mjs deploy/nas/profiles/store.mjs deploy/nas/profiles/convert.mjs deploy/nas/profiles/inventory.mjs deploy/nas/profiles/render.mjs deploy/nas/profiles/inspect_sources.py deploy/nas/profiles/mobile.py deploy/nas/profiles/cores.py deploy/nas/profiles/verify_output.py deploy/nas/profiles/geosite.py /opt/profiles/
+COPY deploy/nas/profiles/anywhere.mjs deploy/nas/profiles/edit.mjs deploy/nas/profiles/store.mjs deploy/nas/profiles/convert.mjs deploy/nas/profiles/inventory.mjs deploy/nas/profiles/render.mjs deploy/nas/profiles/inspect_sources.py deploy/nas/profiles/mobile.py deploy/nas/profiles/cores.py deploy/nas/profiles/verify_output.py deploy/nas/profiles/geosite.py /opt/profiles/
 COPY --chmod=755 deploy/nas/start.sh /usr/local/bin/launch-nas
 WORKDIR /base
 EXPOSE 25500/tcp

@@ -149,3 +149,14 @@ test('编辑需要独立授权，预览不改记录，提交后同一地址读�
    assert.equal((await (await fetch(file)).json()).home,body.home)
  } finally { server.close();rmSync(root,{recursive:true}) }
 })
+
+test('Anywhere 分离节点与路由，单家庭和混合来源都能独立导入',async()=>{
+ const {anywhereSubscription}=await import('./anywhere.mjs')
+ const home='socks5://test:demo@home.example:1080'
+ const solo=await anywhereSubscription({home,homeOnly:true},[],null)
+ assert.equal(decodeURIComponent(Buffer.from(solo,'base64').toString()),home+'#国内金域')
+ const raw='socks5://third.example:1080#third'
+ const combo=await anywhereSubscription({home,links:[raw]},[],null)
+ assert.deepEqual(decodeURIComponent(Buffer.from(combo,'base64').toString()).split('\n'),[raw,home+'#国内金域'])
+ await assert.rejects(anywhereSubscription({links:['vmess://demo']},[],null))
+})

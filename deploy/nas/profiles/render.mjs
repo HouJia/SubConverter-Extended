@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { convert, registeredProviders } from './convert.mjs'
+import { anywhereSubscription } from './anywhere.mjs'
 import { countryGroups } from './inventory.mjs'
 
-export const formats = Object.freeze({clash:'yaml', quanx:'conf', loon:'conf', egern:'yaml', shadowrocket:'conf', singbox:'json', xray:'json'})
+export const formats = Object.freeze({clash:'yaml', quanx:'conf', loon:'conf', egern:'yaml', shadowrocket:'conf', anywhere:'conf', singbox:'json', xray:'json'})
 
 async function python(script, value) {
   const path = fileURLToPath(new URL(script, import.meta.url))
@@ -52,6 +53,9 @@ export async function render(input, request = fetch) {
   }
   const current = raw.length ? JSON.parse(await python('inspect_sources.py',raw)) : null
   const snapshot = current ? {...countryGroups(current.names), endpoints:current.endpoints} : null
+  if (format === 'anywhere') {
+    return anywhereSubscription(input, [...nodes,...(current?.nodes || [])], request)
+  }
   if (format === 'shadowrocket') {
     if (input.home || links.some(link=>/^socks5?:/i.test(link)) ||
         [...nodes,...(current?.nodes || [])].some(node=>node.type==='socks5')) throw Error('unsupported SOCKS export')

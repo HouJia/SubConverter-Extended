@@ -1,5 +1,6 @@
 #include "handler/version_page.h"
 
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -50,7 +51,19 @@ std::string headerValue(const Request &request, const std::string &name) {
   return trimWhitespace(iter->second, true, true);
 }
 
+bool acceptsPlainText(const Request &request) {
+  std::istringstream types(toLower(headerValue(request, "Accept")));
+  std::string type;
+  while (std::getline(types, type, ',')) {
+    if (trimWhitespace(type, true, true) == "text/plain")
+      return true;
+  }
+  return false;
+}
+
 bool isScriptVersionProbe(const Request &request) {
+  if (acceptsPlainText(request))
+    return true;
   std::string fetch_mode = toLower(headerValue(request, "Sec-Fetch-Mode"));
   std::string fetch_dest = toLower(headerValue(request, "Sec-Fetch-Dest"));
 
@@ -88,7 +101,7 @@ std::string plainText(Request &, Response &) { return buildPlainVersion(); }
 std::string page(Request &request, Response &response) {
   response.headers["X-Robots-Tag"] =
       "noindex, nofollow, noarchive, nosnippet, noimageindex";
-  response.headers["Vary"] = "Sec-Fetch-Mode, Sec-Fetch-Dest, Origin";
+  response.headers["Vary"] = "Accept, Sec-Fetch-Mode, Sec-Fetch-Dest, Origin";
   if (isScriptVersionProbe(request)) {
     response.content_type = "text/plain; charset=utf-8";
     response.headers["Cache-Control"] = "no-store";

@@ -3,10 +3,14 @@ title: 修改记录
 description: 本仓定制修改与验证记录。
 category: projects
 created: 2026-10-27 09:29:51 CST (UTC+8)
-updated: 2027-01-02 15:50:37 CST (UTC+8)
+updated: 2027-01-02 16:38:58 CST (UTC+8)
 ---
 
 # 修改记录
+
+## 2027-01-02 16:38:58 CST (UTC+8)
+
+版本接口支持纯文本请求，保留浏览器版本页。增加 Anywhere 节点订阅，路由规则独立导入。
 
 ## 2027-01-02 15:50:37 CST (UTC+8)
 
