@@ -50,6 +50,7 @@ for proto,link in [('anytls','anytls://test@demo.example.org:443?sni=demo.exampl
   assert by_name['GLOBAL']['proxies'][-1]=='REJECT'
   assert (relay in by_name['GLOBAL']['proxies'])==compact
   assert all(g['icon'].startswith('https://') for g in groups[:-1])
+  assert len({g['icon'] for g in groups[:-1]}) == len(groups) - 1
   if compact:
    assert {g['name'] for g in groups[:-1] if not g.get('hidden')}=={
     '场景 · AI 服务','大厂 · Cursor','验证 · 期望代理','验证 · 期望直连','办公 · 滴滴内网',

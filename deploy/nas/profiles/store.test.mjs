@@ -164,3 +164,27 @@ test('Anywhere 分离节点与路由，单家庭和混合来源都能独立导�
  assert.deepEqual(decodeURIComponent(Buffer.from(combo,'base64').toString()).split('\n'),[raw,home+'#国内金域'])
  await assert.rejects(anywhereSubscription({links:['vmess://demo']},[],null))
 })
+
+test('自设管理密码需要现有授权，更新后原密钥失效，下载仍可用', async () => {
+ const root = mkdtempSync(tmpdir()+'/profiles-')
+ const initial = 'Bearer ' + 'a'.repeat(43)
+ const digest = createHash('sha256').update(initial).digest('hex')
+ const server = storage(root,digest,async ()=>'fixture')
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+ try {
+  const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'
+  const post=(target,auth,data)=>fetch(target,{method:'POST',headers:{
+   'content-type':'application/json','sec-fetch-site':'same-origin',authorization:auth},body:JSON.stringify(data)})
+  const created=await post(url,initial,{format:'clash',edition:'work',sources:[],nodes:[],home:'socks5://home.example:1080',homeOnly:true,includeHome:true})
+  assert.equal(created.status,201)
+  const file=url+await created.text()
+  const password='测试专用密码-2027-Alpha'
+  const next='Password '+Buffer.from(password).toString('base64')
+  assert.equal((await post(file+'/password','', {password})).status,403)
+  assert.equal((await post(file+'/password',initial,{password:'short'})).status,400)
+  assert.equal((await post(file+'/password',initial,{password})).status,200)
+  assert.equal((await post(file+'/edit',initial,{})).status,403)
+  assert.equal((await post(file+'/edit',next,{})).status,200)
+  assert.equal(await (await fetch(file)).text(),'fixture')
+ } finally {server.close();rmSync(root,{recursive:true})}
+})

@@ -71,6 +71,9 @@ export async function render(input, request = fetch) {
     }
     return clash
   }
+  if (['quanx', 'loon', 'egern'].includes(format)) {
+    return python('mobile.py', {clash, providerNodes:current?.nodes || [], format, includeHome})
+  }
   if (nodes.length || links.length || sources.length > 1) throw Error('unsupported native node combination')
   return python('mobile.py',{clash, provider:raw[0] || '', format, includeHome})
 }

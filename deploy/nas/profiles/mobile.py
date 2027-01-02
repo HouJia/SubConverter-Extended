@@ -10,9 +10,21 @@ from geosite import read_sites
 request = json.load(sys.stdin)
 cfg = yaml.safe_load(request['clash'])
 geosite = Path(sys.argv[1])
-nodes = yaml.safe_load(request['provider'])['proxies'] if request['provider'] else []
+native = 'providerNodes' in request
+nodes = request['providerNodes'] if native else yaml.safe_load(request['provider'])['proxies'] if request['provider'] else []
+local = cfg.get('proxies', [])
+homes = [n for n in local if n['name'] == '国内金域']
+if native:
+    nodes += [n for n in local if n['name'] != '国内金域']
+# The registered NLG source has a hybrid handshake which these formats cannot express.
+# Preserve the established two-HY2 profile, and fail closed on other unsupported inputs.
+if native and len(nodes) == 3 and sum(n['type'] == 'hysteria2' for n in nodes) == 2:
+    nodes = [n for n in nodes if not (
+        n['type'] == 'vless' and n['name'].startswith('nlg-美国-') and
+        n.get('reality-opts', {}).get('support-x25519mlkem768'))]
 hy = [n for n in nodes if n['type'] == 'hysteria2']
-homes = cfg.get('proxies', [])
+socks = [n for n in nodes if n['type'] == 'socks5']
+vless = [n for n in nodes if n['type'] == 'vless']
 home = homes[0] if homes else None
 H = '国内金域'
 US = '地区 · 美国节点'
@@ -28,13 +40,30 @@ R = 'REJECT'
 URL = 'https://www.gstatic.com/generate_204'
 if len(homes) > 1 or home and (home['type'] != 'socks5' or home['name'] != H):
     raise ValueError('invalid home')
-if bool(home) != request['includeHome'] or not (home or hy):
+if bool(home) != request['includeHome'] or not (home or nodes):
     raise ValueError('missing endpoint')
-if nodes and (len(nodes) != 3 or len(hy) != 2 or nodes[0]['type'] != 'vless'):
+if not native and nodes and (len(nodes) != 3 or len(hy) != 2 or nodes[0]['type'] != 'vless'):
     raise ValueError('unsupported node inventory')
-if len({n['name'] for n in hy}) != len(hy):
+if native and len(hy) + len(socks) + len(vless) != len(nodes):
+    raise ValueError('unsupported mobile protocol')
+if len({n['name'] for n in nodes}) != len(nodes) or any(n['name'] == H for n in nodes):
     raise ValueError('duplicate node names')
-for n in ([home] if home else []) + hy:
+for n in vless if native else []:
+    reality = n.get('reality-opts', {})
+    if n.get('network', 'tcp') != 'tcp' or not n.get('tls') or not reality.get('public-key'):
+        raise ValueError('unsupported VLESS transport')
+    if n.get('flow') not in ('xtls-rprx-vision', '', None) or reality.get('support-x25519mlkem768'):
+        raise ValueError('unsupported VLESS handshake')
+    if n.get('skip-cert-verify') or not re.fullmatch(r'[a-zA-Z0-9_.-]+', n['servername']):
+        raise ValueError('invalid VLESS security')
+    if not re.fullmatch(r'[a-zA-Z0-9_-]+', reality['public-key']) or not re.fullmatch(r'[a-fA-F0-9]{0,16}', reality.get('short-id','')):
+        raise ValueError('invalid Reality parameters')
+    if not re.fullmatch(r'[a-fA-F0-9-]{36}', n['uuid']):
+        raise ValueError('invalid UUID')
+for n in socks:
+    if n.get('tls') or n.get('dialer-proxy') or not bool(n.get('username')) == bool(n.get('password')):
+        raise ValueError('unsupported SOCKS5 options')
+for n in ([home] if home else []) + (nodes if native else hy):
     if not re.fullmatch(r'[a-zA-Z0-9_.-]+', n['server']) or not re.fullmatch(r'[a-zA-Z0-9_ ·\u4e00-\u9fff-]+', n['name']):
         raise ValueError('invalid name or address')
     if not isinstance(n['port'], int) or not 1 <= n['port'] <= 65535:
@@ -42,9 +71,9 @@ for n in ([home] if home else []) + hy:
     if any(re.search(r'[,\s;#"\\]', str(n[k])) for k in ('username', 'password', 'obfs-password', 'sni') if k in n):
         raise ValueError('invalid node field')
 for n in hy:
-    if n['obfs'] != 'salamander' or n['alpn'] != ['h3'] or not n['name'].startswith('nlg-美国-'):
+    if n.get('obfs') != 'salamander' or n['alpn'] != ['h3'] or n.get('skip-cert-verify'):
         raise ValueError('unsupported HY2')
-if len(cfg.get('proxy-providers', {})) != int(bool(nodes)):
+if not native and len(cfg.get('proxy-providers', {})) != int(bool(nodes)):
     raise ValueError('unexpected provider')
 
 def save(name, body):
@@ -73,7 +102,11 @@ def select_rules():
             seen.add((typ0, val))
             yield (typ0, val, target)
 mobile = list(select_rules())
-names = [n['name'] for n in hy]
+names = [n['name'] for n in nodes] if native else [n['name'] for n in hy]
+us_names = [n for n in names if re.search(r'美国|洛杉矶|\bUS(?:A)?\b|Los Angeles', n, re.I)]
+if not native:
+    us_names = names
+pools_by_name = {BEST:names, US:us_names}
 
 def choices():
     ret = {}
@@ -84,10 +117,14 @@ def choices():
         vals = list(g['proxies'])
         if not home:
             vals = [v for v in vals if v != H]
-        if not names:
-            vals = [v for v in vals if v not in (BEST, US)]
+        vals = [v for v in vals if v not in pools_by_name or pools_by_name[v]]
+        if native:
+            vals = [v for v in vals if not v.startswith('地区 · ') or v == US]
+            if k in ('场景 · AI 服务', '大厂 · Cursor', '大厂 · Google', '大厂 · TikTok'):
+                vals = [v for v in vals if v not in names or v in us_names]
         if g.get('use'):
-            vals = vals[:-1] + names + vals[-1:]
+            candidates = us_names if k in ('场景 · AI 服务', '大厂 · Cursor', '大厂 · Google', '大厂 · TikTok') else names
+            vals = list(dict.fromkeys(vals[:-1] + candidates + vals[-1:]))
         if not vals:
             vals = [R]
         ret[k] = vals
@@ -100,9 +137,22 @@ def endpoint(n):
 def egern():
     """Egern 保留独立的协议和端口动作。"""
     items = [{'socks5': dict(name=H, server=home['server'], port=home['port'], username=home['username'], password=home['password'], udp_relay=True)}] if home else []
+    for n in socks:
+        item = dict(name=n['name'], server=n['server'], port=n['port'], udp_relay=bool(n.get('udp')))
+        if n.get('username'):
+            item.update(username=n['username'], password=n['password'])
+        items.append({'socks5':item})
+    for n in vless:
+        opts = n['reality-opts']
+        tls = dict(sni=n['servername'], reality=dict(public_key=opts['public-key'], short_id=opts.get('short-id','')))
+        item = dict(name=n['name'], server=n['server'], port=n['port'], user_id=n['uuid'],
+                    udp_relay=bool(n.get('udp')), transport={'tls':tls})
+        if n.get('flow'):
+            item['flow'] = n['flow']
+        items.append({'vless':item})
     for n in hy:
         items.append({'hysteria2': dict(name=n['name'], server=n['server'], port=n['port'], auth=n['password'], sni=n['sni'], obfs='salamander', obfs_password=n['obfs-password'], skip_tls_verify=False)})
-    pools = [{'auto_test': dict(name=k, policies=names, interval=300, tolerance=50, latency_test_url=URL)} for k in (BEST, US)] if names else []
+    pools = [{'auto_test': dict(name=k, policies=values, interval=300, tolerance=50, latency_test_url=URL)} for k, values in pools_by_name.items() if values]
     pools += [{'select': dict(name=k, policies=vs, hidden=k not in ('场景 · AI 服务', '大厂 · Cursor', '验证 · 期望代理', '验证 · 期望直连', '办公 · 滴滴内网', '大厂 · Apple', '底座 · 国内直连', '底座 · 海外代理', '系统 · 拦截', '系统 · 漏网之鱼', '场景 · 学术与数据'))} for (k, vs) in groups.items()]
     rs = []
     types = {'DOMAIN': 'domain', 'DOMAIN-SUFFIX': 'domain_suffix', 'DOMAIN-KEYWORD': 'domain_keyword', 'GEOIP': 'geoip', 'IP-CIDR': 'ip_cidr', 'IP-CIDR6': 'ip_cidr6'}
@@ -124,9 +174,16 @@ def textapp(q):
             text.append(f"socks5 = {endpoint(home)}, username={home['username']}, password={home['password']}, udp-relay=true, tag={H}")
         for n in hy:
             text.append(f"hysteria2 = {endpoint(n)}, password={n['password']}, salamander-password={n['obfs-password']}, tls-host={n['sni']}, tls-verification=true, udp-relay=true, tag={n['name']}")
+        for n in socks:
+            credentials = f", username={n['username']}, password={n['password']}" if n.get('username') else ''
+            text.append(f"socks5 = {endpoint(n)}{credentials}, udp-relay={str(bool(n.get('udp'))).lower()}, tag={n['name']}")
+        for n in vless:
+            opts = n['reality-opts']
+            flow = ', vless-flow=' + n['flow'] if n.get('flow') else ''
+            text.append(f"vless = {endpoint(n)}, method=none, password={n['uuid']}, obfs=over-tls, obfs-host={n['servername']}, reality-base64-pubkey={opts['public-key']}, reality-hex-shortid={opts.get('short-id','')}{flow}, udp-relay={str(bool(n.get('udp'))).lower()}, tag={n['name']}")
         text += ['', '[policy]']
         if names:
-            text += [f"url-latency-benchmark = {k}, {', '.join(names)}, check-interval=300, tolerance=50" for k in (BEST, US)]
+            text += [f"url-latency-benchmark = {k}, {', '.join(values)}, check-interval=300, tolerance=50" for k, values in pools_by_name.items() if values]
         text += ['static = ' + k + ', ' + ', '.join((x.lower() if x in (D, R) else x for x in vs)) for (k, vs) in groups.items()]
         text += ['', '[filter_local]']
         types = {'DOMAIN': 'host', 'DOMAIN-SUFFIX': 'host-suffix', 'DOMAIN-KEYWORD': 'host-keyword', 'GEOIP': 'geoip', 'IP-CIDR': 'ip-cidr', 'IP-CIDR6': 'ip6-cidr'}
@@ -136,9 +193,16 @@ def textapp(q):
             text.append(f'''{H} = socks5,{home['server']},{home['port']},{home['username']},"{home['password']}",over-tls=false,udp=true,block-quic=true''')
         for n in hy:
             text.append(f'''{n['name']} = Hysteria2,{n['server']},{n['port']},"{n['password']}",sni={n['sni']},salamander-password="{n['obfs-password']}",skip-cert-verify=false,udp=true,block-quic=true''')
+        for n in socks:
+            credentials = f",{n['username']},\"{n['password']}\"" if n.get('username') else ''
+            text.append(f"{n['name']} = socks5,{n['server']},{n['port']}{credentials},udp={str(bool(n.get('udp'))).lower()},block-quic=true")
+        for n in vless:
+            opts = n['reality-opts']
+            flow = ',flow=' + n['flow'] if n.get('flow') else ''
+            text.append(f"{n['name']} = VLESS,{n['server']},{n['port']},\"{n['uuid']}\",transport=tcp{flow},public-key=\"{opts['public-key']}\",short-id={opts.get('short-id','')},sni={n['servername']},udp={str(bool(n.get('udp'))).lower()},block-quic=true")
         text += ['', '[Proxy Group]']
         if names:
-            text += [f"{k} = url-test,{','.join(names)},url={URL},interval=300,tolerance=50" for k in (BEST, US)]
+            text += [f"{k} = url-test,{','.join(values)},url={URL},interval=300,tolerance=50" for k, values in pools_by_name.items() if values]
         text += [k + ' = select,' + ','.join(vs) for (k, vs) in groups.items()]
         text += ['', '[Rule]']
         types = {'DOMAIN': 'DOMAIN', 'DOMAIN-SUFFIX': 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD': 'DOMAIN-KEYWORD', 'GEOIP': 'GEOIP', 'IP-CIDR': 'IP-CIDR', 'IP-CIDR6': 'IP-CIDR6'}
