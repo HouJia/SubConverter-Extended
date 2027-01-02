@@ -6,7 +6,9 @@ COPY deploy/nas/all_base.tpl /base/base/all_base.tpl
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/lib/libstdc++.so.6* /usr/lib/
 COPY --from=node /usr/lib/libgcc_s.so.1 /usr/lib/
-RUN python3 -B -c "import yaml"
+# Alpine services use musl. Only start-subconverter sets the glibc search path.
+ENV LD_LIBRARY_PATH=""
+RUN python3 -B -c "import yaml" && node --version
 COPY deploy/nas/profiles/store.mjs deploy/nas/profiles/convert.mjs deploy/nas/profiles/inventory.mjs deploy/nas/profiles/render.mjs deploy/nas/profiles/mobile.py deploy/nas/profiles/geosite.py /opt/profiles/
 COPY --chmod=755 deploy/nas/start.sh /usr/local/bin/launch-nas
 WORKDIR /base
