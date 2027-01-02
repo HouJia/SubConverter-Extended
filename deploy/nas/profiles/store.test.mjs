@@ -26,7 +26,7 @@ test('同域私有订阅需要授权生成和撤销，禁止枚举，原文回�
  const server=storage(root,digest, fixture)
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
  try {
-  const url='http://127.0.0.1:'+server.address().port+'/subw/profiles/v1/'
+  const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'
   const body='proxy-groups: []\nrules: [MATCH]\n'
   const headers={authorization,'Content-Type':'application/octet-stream'}
   assert.equal((await fetch(url,{method:'POST',body})).status,403)
@@ -49,8 +49,8 @@ test('同源简称直达，拒绝空值与未知账号，重发不改旧地址',
  const server=storage(root,'0'.repeat(64),fixture)
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
  try {
-  const url='http://127.0.0.1:'+server.address().port+'/subw/profiles/v1/'
-  const headers={'content-type':'application/json','x-subweb-defaults':'1','sec-fetch-site':'same-origin'}
+  const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'
+  const headers={'content-type':'application/json','x-subconverter-defaults':'1','sec-fetch-site':'same-origin'}
   assert.equal((await fetch(url,{headers})).status,403)
   assert.equal((await fetch(url,{method:'POST',headers,body:'{}'})).status,403)
   assert.equal((await fetch(url,{method:'POST',headers:{...headers,'sec-fetch-site':'cross-site'},body:'{}'})).status,403)
@@ -84,4 +84,39 @@ test('同源简称直达，拒绝空值与未知账号，重发不改旧地址',
   assert.equal((await submitSolo({edition:'home'})).status,400)
   assert.equal((await submitSolo({sources:['https://example.org/extra']})).status,400)
  }finally{server.close();rmSync(root,{recursive:true})}
+})
+
+test('手机订阅只保存输入，三种格式各自刷新，旧路径关闭',async()=>{
+ const root=mkdtempSync(tmpdir()+'/profiles-')
+ const {writeFileSync,readFileSync}=await import('node:fs')
+ const source='https://example.org/sample'
+ writeFileSync(root+'/accounts.json',JSON.stringify({alpha:{source,home:'socks5://home.example:1080'}}))
+ let calls=0
+ const server=storage(root,'a'.repeat(64),async data=>JSON.stringify([data.format,!!data.home,++calls]))
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+ try {
+  const base='http://127.0.0.1:'+server.address().port
+  const url=base+'/subapi/profiles/v1/'
+  const headers={'content-type':'application/json','x-subconverter-defaults':'1','sec-fetch-site':'same-origin'}
+  const submit=data=>fetch(url,{method:'POST',headers,body:JSON.stringify({edition:'work',alias:'alpha',sources:[],nodes:[],home:'',...data})})
+  for(const format of ['quanx','loon','egern']){
+   for(const includeHome of [false,true]){
+    const r=await submit({format,includeHome})
+    assert.equal(r.status,201)
+    const id=await r.text()
+    assert.equal(id.endsWith('.yaml'),format==='egern')
+    const stored=readFileSync(root+'/'+id,'utf8')
+    assert.match(stored,/^profile-v3/)
+    assert.doesNotMatch(stored,/proxy-groups:/)
+    const one=await (await fetch(url+id)).json()
+    const two=await (await fetch(url+id)).json()
+    assert.deepEqual(one.slice(0,2),[format,includeHome])
+    assert.equal(two[2],one[2]+1)
+    assert.equal((await fetch(base+'/subw/profiles/v1/'+id)).status,404)
+    assert.equal((await fetch(base+'/profiles/v1/'+id)).status,404)
+   }
+  }
+  assert.equal((await submit({format:'loon',sources:['https://example.org/unregistered']})).status,403)
+  assert.equal((await submit({format:'unknown'})).status,400)
+ } finally {server.close();rmSync(root,{recursive:true})}
 })

@@ -13,13 +13,15 @@
 | 入口 | 责任 |
 |---|---|
 | /subapi/sub | 转发到 25500 的 /sub，按参数转换。完整查询串可能含凭据，不能用作公开链接。 |
-| /profiles/v1/ 与 /subw/profiles/v1/ | 18531 的 [订阅服务](deploy/nas/profiles/store.mjs) 保存输入记录，读取时由 [转换逻辑](deploy/nas/profiles/convert.mjs) 调用 127.0.0.1:25500/sub。/var/lib/subweb 是转换器内的历史目录名。 |
+| /subapi/profiles/v1/ | 网关直接转发至转换器 18531。输入保存在 /var/lib/subconverter/profiles，读取时由后端调用内部 /sub 并按客户端生成。 |
 | /terminal-profile/ | 外层网关从独立发布目录提供已验收的静态 YAML。终端维护工具负责发布和回退。 |
 
-新部署优先将个人订阅入口直接接入后端网关，保留旧 URL。变更前核对外层反代和服务端路由，验证登记、刷新、失败时的旧配置和日志脱敏。/subapi/profiles/v1/ 需要先配置路由，不能靠替换路径启用。
+网关使用 [专属路由](deploy/nas/profiles/gateway.conf)，只在 HTTPS 站点启用。加入转换器专用 Docker 网络，保持 18531 无宿主端口映射。日志映射只记录固定标签。容器只读挂载 /etc/subconverter/publish.sha256 和 /run/subconverter，后者含 inventory.json 与 geosite.dat。入口记录目录需由 UID 101 读写。密钥、节点和订阅记录均留在运行环境。
+
+移动端精简版的 format 为 quanx、loon 或 egern。可选 includeHome 和 homeOnly。当前已登记的节点源使用两条 HY2，VLESS 尚未验证，遇到不同拓扑拒绝发布。不能把私有成品或节点数据加入镜像。更新时先核验新地址、节点轮换、旧路径关闭和日志脱敏。
 
 ## 来源与发布
 
 upstreams.json 记录本轮固定来源。merge 项用 git merge-base --is-ancestor 复核，review 只表示功能对照。开发线 jace/dev，交付线 jace/main。只读更新来源后先比较历史，再建独立任务树集成。不得将上游自动发行流程当成本仓发布授权。
 
-更新时间 2027-01-02 12:47:29 CST (UTC+8)
+更新时间 2027-01-02 14:03:19 CST (UTC+8)
