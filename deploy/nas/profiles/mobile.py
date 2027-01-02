@@ -169,7 +169,7 @@ def egern():
 def textapp(q):
     """Quantumult X 和 Loon 共用域名顺序，节点和分组按各自语法输出。"""
     if q:
-        text = ['[general]', 'server_check_url = ' + URL, 'fallback_udp_policy = reject', 'udp_drop_list = 3478, 5349, 19302, QUIC', '', '[server_local]']
+        text = ['[general]', 'server_check_url = ' + URL, 'fallback_udp_policy = reject', 'udp_drop_list = 3478, 5349, 19302, QUIC', '', '[dns]', '', '[server_remote]', '', '[filter_remote]', '', '[rewrite_remote]', '', '[server_local]']
         if home:
             text.append(f"socks5 = {endpoint(home)}, username={home['username']}, password={home['password']}, udp-relay=true, tag={H}")
         for n in hy:
@@ -199,18 +199,22 @@ def textapp(q):
         for n in vless:
             opts = n['reality-opts']
             flow = ',flow=' + n['flow'] if n.get('flow') else ''
-            text.append(f"{n['name']} = VLESS,{n['server']},{n['port']},\"{n['uuid']}\",transport=tcp{flow},public-key=\"{opts['public-key']}\",short-id={opts.get('short-id','')},sni={n['servername']},udp={str(bool(n.get('udp'))).lower()},block-quic=true")
+            text.append(f"{n['name']} = VLESS,{n['server']},{n['port']},\"{n['uuid']}\",transport=tcp{flow},public-key=\"{opts['public-key']}\",short-id={opts.get('short-id','')},over-tls=true,sni={n['servername']},udp={str(bool(n.get('udp'))).lower()},block-quic=true")
         text += ['', '[Proxy Group]']
         if names:
             text += [f"{k} = url-test,{','.join(values)},url={URL},interval=300,tolerance=50" for k, values in pools_by_name.items() if values]
         text += [k + ' = select,' + ','.join(vs) for (k, vs) in groups.items()]
         text += ['', '[Rule]']
+        for port in ('3478', '5349', '19302'):
+            text.append(f'AND,((PROTOCOL,UDP),(DEST-PORT,{port})),{WEB}')
         types = {'DOMAIN': 'DOMAIN', 'DOMAIN-SUFFIX': 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD': 'DOMAIN-KEYWORD', 'GEOIP': 'GEOIP', 'IP-CIDR': 'IP-CIDR', 'IP-CIDR6': 'IP-CIDR6'}
     for (typ, value, target) in mobile:
         if q and target in (D, R):
             target = target.lower()
         text.append(','.join([types[typ], value, target]))
     text.append(('final' if q else 'FINAL') + ',' + CATCH)
+    if q:
+        text += ['', '[rewrite_local]', '', '[task_local]', '', '[mitm]']
     save(('QuantumultX' if q else 'Loon') + '.conf', '\n'.join(text) + '\n')
 if request['format'] in ('singbox','xray'):
     from cores import core

@@ -125,7 +125,7 @@ test('手机订阅只保存输入，三种格式各自刷新，旧路径关闭',
  } finally {server.close();rmSync(root,{recursive:true})}
 })
 
-test('编辑需要独立授权，预览不改记录，提交后同一地址读取新版',async()=>{
+test('持短链编辑，预览不改记录，提交后同一地址读取新版',async()=>{
  const root=mkdtempSync(tmpdir()+'/profiles-')
  const authorization='Bearer editor'
  const digest=createHash('sha256').update(authorization).digest('hex')
@@ -141,7 +141,12 @@ test('编辑需要独立授权，预览不改记录，提交后同一地址读�
    const post=(path, data, method='POST')=>fetch(path,{method,headers,body:JSON.stringify(data)})
    const file=url+await (await post(url,body)).text()
    assert.equal((await fetch(file+'/edit',{method:'POST'})).status,403)
+   delete headers.authorization
    const original=await (await post(file+'/edit',{})).json()
+   assert.equal((await post(url+'b'.repeat(43)+'.yaml/edit',{})).status,404)
+   assert.equal((await post(file+'/password',{})).status,404)
+   assert.equal((await fetch(file+'/edit',{method:'POST',headers:{...headers,'sec-fetch-site':'cross-site'}})).status,403)
+   assert.equal((await fetch(file,{method:'DELETE',headers})).status,403)
    headers['if-match']=original.revision
    body.home='socks5://two.example:1080'
    assert.equal((await post(file+'/preview',body)).status,200)
@@ -163,28 +168,4 @@ test('Anywhere 分离节点与路由，单家庭和混合来源都能独立导�
  const combo=await anywhereSubscription({home,links:[raw]},[],null)
  assert.deepEqual(decodeURIComponent(Buffer.from(combo,'base64').toString()).split('\n'),[raw,home+'#国内金域'])
  await assert.rejects(anywhereSubscription({links:['vmess://demo']},[],null))
-})
-
-test('自设管理密码需要现有授权，更新后原密钥失效，下载仍可用', async () => {
- const root = mkdtempSync(tmpdir()+'/profiles-')
- const initial = 'Bearer ' + 'a'.repeat(43)
- const digest = createHash('sha256').update(initial).digest('hex')
- const server = storage(root,digest,async ()=>'fixture')
- await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
- try {
-  const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'
-  const post=(target,auth,data)=>fetch(target,{method:'POST',headers:{
-   'content-type':'application/json','sec-fetch-site':'same-origin',authorization:auth},body:JSON.stringify(data)})
-  const created=await post(url,initial,{format:'clash',edition:'work',sources:[],nodes:[],home:'socks5://home.example:1080',homeOnly:true,includeHome:true})
-  assert.equal(created.status,201)
-  const file=url+await created.text()
-  const password='测试专用密码-2027-Alpha'
-  const next='Password '+Buffer.from(password).toString('base64')
-  assert.equal((await post(file+'/password','', {password})).status,403)
-  assert.equal((await post(file+'/password',initial,{password:'short'})).status,400)
-  assert.equal((await post(file+'/password',initial,{password})).status,200)
-  assert.equal((await post(file+'/edit',initial,{})).status,403)
-  assert.equal((await post(file+'/edit',next,{})).status,200)
-  assert.equal(await (await fetch(file)).text(),'fixture')
- } finally {server.close();rmSync(root,{recursive:true})}
 })

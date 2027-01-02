@@ -21,9 +21,9 @@ Anywhere 输出独立节点列表，路由使用应用的 .arrs 文件。GET /ve
 
 动态订阅保存输入。每次下载重新读取订阅源，按实际节点生成国家组。多来源按名称合并，重复节点名、缺少来源、无法导出的节点均拒绝发布。家庭 SOCKS5 由独立字段指定。主输入框里的 socks5:// 与 socks:// 都表示普通节点。
 
-编辑密钥的 Bearer 摘要只读挂载在 /run/subconverter/editor.sha256。编辑接口仅接受同源 JSON，POST 地址加 /edit 读取输入及版本，POST 加 /preview 预览，PUT 原地址带 If-Match 提交。成功后同一地址返回新配置，失败保留原记录。下载地址本身没有编辑权限。
+同一条订阅短链授权下载和编辑。浏览器同源 JSON 请求 POST 地址加 /edit 读取输入及版本，POST 加 /preview 预览，PUT 原地址带 If-Match 提交。成功后同一地址返回新配置，失败保留原记录。把短链当作私有凭据保管。独立管理密钥仅用于维护者注册新来源或撤销记录。
 
-网关使用 [专属路由](deploy/nas/profiles/gateway.conf)，只在 HTTPS 站点启用。加入转换器专用 Docker 网络，保持 18531 无宿主端口映射。日志映射只记录固定标签。容器只读挂载 /run/subconverter/editor.sha256 和 /run/subconverter，后者含 inventory.json 与 geosite.dat。入口记录目录需由 UID 101 读写。密钥、节点和订阅记录均留在运行环境。
+网关使用 [专属路由](deploy/nas/profiles/gateway.conf)，只在 HTTPS 站点启用。另在内网 IP 对应的 HTTP 站点加载 [旁路由下载规则](deploy/nas/profiles/gateway-lan.conf)，只允许指定路由器读取 YAML。加入转换器专用 Docker 网络，保持 18531 无宿主端口映射。日志映射只记录固定标签。容器只读挂载 /run/subconverter/editor.sha256 和 /run/subconverter，后者含 inventory.json 与 geosite.dat。入口记录目录需由 UID 101 读写。密钥、节点和订阅记录均留在运行环境。
 
 移动端精简版的 format 为 quanx、loon 或 egern。可选 includeHome 和 homeOnly。当前已登记的节点源使用两条 HY2，VLESS 尚未验证，遇到不同拓扑拒绝发布。不能把私有成品或节点数据加入镜像。更新时先核验新地址、节点轮换、旧路径关闭和日志脱敏。
 

@@ -21,4 +21,27 @@ except HTTPError as e:
     assert e.code == 403
 else:
     raise AssertionError('unauthorized read')
+
+
+with client.open(Request(base + ident + '/edit', data=b'{}', headers={
+    'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json'}), timeout=10) as r:
+    assert json.loads(r.read())['input']['home'] == profile['home']
+
+# Validate the installed renderers, including a single SOCKS endpoint.
+for fmt in ('loon', 'quanx', 'egern'):
+    profile['format'] = fmt
+    with client.open(Request(base, data=json.dumps(profile).encode(), headers=headers), timeout=30) as r:
+        ident = r.read().decode()
+    with client.open(base + ident, timeout=30) as r:
+        content = r.read().decode()
+    if fmt == 'quanx':
+        for section in ('dns', 'server_local', 'policy', 'filter_local', 'mitm'):
+            assert content.count('[' + section + ']') == 1
+        assert 'socks5 =' in content
+    elif fmt == 'loon':
+        for port in ('3478', '5349', '19302'):
+            assert f'AND,((PROTOCOL,UDP),(DEST-PORT,{port})),' in content
+    else:
+        import yaml
+        assert yaml.safe_load(content)['proxies'][0]['socks5']['name'] == '国内金域'
 print('profiles OK')

@@ -1,5 +1,5 @@
-import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { createHash, scrypt, timingSafeEqual } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 
 const derive = promisify(scrypt)
@@ -10,7 +10,6 @@ const read = file => existsSync(file) ? readFileSync(file, 'utf8') : ''
 
 export function management(root, digest) {
   const path = root + '/editor.password'
-  const authorized = new WeakMap()
   let pending = 0
   async function check(req) {
     const header = req.headers.authorization || ''
@@ -30,29 +29,7 @@ export function management(root, digest) {
         if (!timingSafeEqual(key, Buffer.from(hash, 'hex')) || state !== read(path)) return false
       } finally { pending-- }
     }
-    authorized.set(req, state)
     return true
   }
-  async function change(req, file, send) {
-    if (req.method !== 'POST' || req.headers['sec-fetch-site'] !== 'same-origin' ||
-        req.headers['content-type'] !== 'application/json' || !existsSync(file)) return send(403)
-    const chunks = []
-    let size = 0
-    for await (const chunk of req) {
-      size += chunk.length
-      if (size > 1024) return send(413)
-      chunks.push(chunk)
-    }
-    let password
-    try { password = JSON.parse(Buffer.concat(chunks)).password } catch { return send(400) }
-    if (!valid(password)) return send(400)
-    const salt = randomBytes(16).toString('hex')
-    const hash = await derive(password, salt, 32, options)
-    if (read(path) !== authorized.get(req)) return send(409)
-    const temp = path + '.' + randomBytes(8).toString('hex')
-    writeFileSync(temp, salt + ':' + hash.toString('hex'), {mode: 0o600, flag: 'wx'})
-    renameSync(temp, path)
-    return send(200, '{}')
-  }
-  return {check, change}
+  return {check}
 }

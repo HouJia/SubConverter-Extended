@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url'
 export function storage(root, digest, generate = render) {
   if (!/^[0-9a-f]{64}$/.test(digest)) throw Error('Missing management key')
   const manager = management(root, digest)
-  const matchType = req => req.method === 'PUT' || /\/(edit|preview|password)$/.test(req.url) ? 'application/json' : 'application/octet-stream'
+  const matchType = req => req.method === 'PUT' || /\/(edit|preview)$/.test(req.url) ? 'application/json' : 'application/octet-stream'
   return createServer(async (req, res) => {
     const send = (code, data = '') => {
       res.writeHead(code, { 'Content-Type': matchType(req), 'X-Content-Type-Options': 'nosniff',
@@ -18,12 +18,13 @@ export function storage(root, digest, generate = render) {
       res.end(data)
     }
     try {
-      const match = /^\/subapi\/profiles\/v1\/([A-Za-z0-9_-]{43}\.(?:yaml|conf|json))?(\/(?:edit|preview|password))?$/.exec(req.url)
+      const match = /^\/subapi\/profiles\/v1\/([A-Za-z0-9_-]{43}\.(?:yaml|conf|json))?(\/(?:edit|preview))?$/.exec(req.url)
       if (!match) return send(404)
       const file = match[1] && root + '/' + match[1]
       if (match[2] || req.method === 'PUT') {
-        if (!file || !await manager.check(req)) return send(403)
-        if (match[2] === '/password') return await manager.change(req, file, send)
+        if (!file) return send(404)
+        // The unguessable profile address grants access only to this profile.
+        // Deletion and creating unrestricted sources keep the separate operator boundary.
         return await edit(req,file,prefix,generate,send)
       }
       if (req.method === 'GET' && file) {

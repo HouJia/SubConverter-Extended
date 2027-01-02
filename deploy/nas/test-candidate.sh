@@ -22,6 +22,20 @@ chmod 644 "$inventory"
 mkdir -p "$work/private"
 cp "$inventory" "$work/private/inventory.json"
 printf 'test-only' | python3 -c 'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' >"$work/private/editor.sha256"
+# Generate a minimal GeoSite fixture from the same rule categories as the image.
+python3 - "$work/private/geosite.dat" <<'PYTHON'
+import re,sys
+from pathlib import Path
+def field(tag, blob):
+    assert len(blob) < 128
+    return bytes([tag, len(blob)]) + blob
+template = Path('deploy/nas/config-template.ini').read_text()
+keys = sorted(set(re.findall(r'GEOSITE,([^,\s]+)', template, re.I)))
+assert keys
+data = b''.join(field(10, field(10, key.upper().encode()) +
+                field(18, b'\x08\x02'+field(18, b'fixture.example.org'))) for key in keys)
+Path(sys.argv[1]).write_bytes(data)
+PYTHON
 chmod 755 "$work/private"
 chmod 644 "$work/private/"*
 id=$(docker run --platform linux/amd64 -d -p 127.0.0.1::25500 -p 127.0.0.1::18531 \
@@ -47,6 +61,7 @@ for address in "$port/healthz" "$profiles/subapi/profiles/v1/"; do
     exit 1
   fi
 done
+docker exec --user 101:101 "$id" sh -ec 'test -r /opt/profiles/mobile.py && test -r /base/config/houjia.local-template.ini && test -r /run/subconverter/geosite.dat'
 python3 deploy/nas/test-version.py "$port"
 python3 deploy/nas/test-conversion.py "$port"
 python3 deploy/nas/test-profiles.py "$profiles"
