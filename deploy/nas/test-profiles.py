@@ -44,4 +44,20 @@ for fmt in ('loon', 'quanx', 'egern'):
     else:
         import yaml
         assert yaml.safe_load(content)['proxies'][0]['socks5']['name'] == '国内金域'
+# Add a real SS node to a single-home profile and exercise all three formats.
+profile.update(homeOnly=False, nodes=[dict(name='美国测试', type='ss', server='ss.example.org',
+               port=443, cipher='aes-256-gcm', password='sample-only', udp=True)])
+for fmt in ('loon', 'quanx', 'egern'):
+    profile['format'] = fmt
+    with client.open(Request(base, data=json.dumps(profile).encode(), headers=headers), timeout=30) as r:
+        ident = r.read().decode()
+    with client.open(base + ident, timeout=30) as r:
+        content = r.read().decode()
+    if fmt == 'egern':
+        node = yaml.safe_load(content)['proxies'][1]['shadowsocks']
+        assert node['method']=='aes-256-gcm' and node['udp_relay']
+    elif fmt == 'loon':
+        assert '美国测试 = Shadowsocks,ss.example.org,443,aes-256-gcm,' in content
+    else:
+        assert 'shadowsocks = ss.example.org:443, method=aes-256-gcm,' in content
 print('profiles OK')

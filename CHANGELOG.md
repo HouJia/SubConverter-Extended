@@ -3,10 +3,14 @@ title: 修改记录
 description: 本仓定制修改与验证记录。
 category: projects
 created: 2026-10-27 09:29:51 CST (UTC+8)
-updated: 2027-01-02 22:17:26 CST (UTC+8)
+updated: 2027-01-02 23:18:41 CST (UTC+8)
 ---
 
 # 修改记录
+
+## 2027-01-02 23:18:41 CST (UTC+8)
+
+三款原生配置支持 Shadowsocks，按实际节点生成地区组，过滤防失联提示，保留家庭入口及独立美国候选。加入三端服务回归。
 
 ## 2027-01-02 22:17:26 CST (UTC+8)
 

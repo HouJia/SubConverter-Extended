@@ -22,6 +22,10 @@ if native and len(nodes) == 3 and sum(n['type'] == 'hysteria2' for n in nodes) =
     nodes = [n for n in nodes if not (
         n['type'] == 'vless' and n['name'].startswith('nlg-美国-') and
         n.get('reality-opts', {}).get('support-x25519mlkem768'))]
+if native:
+    # Provider notices are not connection candidates.
+    nodes = [n for n in nodes if not re.match(r'^防失联(?:\s|$)', n['name'])]
+ss = [n for n in nodes if n['type'] == 'ss']
 hy = [n for n in nodes if n['type'] == 'hysteria2']
 socks = [n for n in nodes if n['type'] == 'socks5']
 vless = [n for n in nodes if n['type'] == 'vless']
@@ -44,7 +48,7 @@ if bool(home) != request['includeHome'] or not (home or nodes):
     raise ValueError('missing endpoint')
 if not native and nodes and (len(nodes) != 3 or len(hy) != 2 or nodes[0]['type'] != 'vless'):
     raise ValueError('unsupported node inventory')
-if native and len(hy) + len(socks) + len(vless) != len(nodes):
+if native and len(hy) + len(socks) + len(vless) + len(ss) != len(nodes):
     raise ValueError('unsupported mobile protocol')
 if len({n['name'] for n in nodes}) != len(nodes) or any(n['name'] == H for n in nodes):
     raise ValueError('duplicate node names')
@@ -60,6 +64,10 @@ for n in vless if native else []:
         raise ValueError('invalid Reality parameters')
     if not re.fullmatch(r'[a-fA-F0-9-]{36}', n['uuid']):
         raise ValueError('invalid UUID')
+for n in ss:
+    if (n.get('cipher') not in ('aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305')
+            or not n.get('password') or n.get('plugin') or n.get('dialer-proxy')):
+        raise ValueError('unsupported Shadowsocks options')
 for n in socks:
     if n.get('tls') or n.get('dialer-proxy') or not bool(n.get('username')) == bool(n.get('password')):
         raise ValueError('unsupported SOCKS5 options')
@@ -107,19 +115,24 @@ us_names = [n for n in names if re.search(r'美国|洛杉矶|\bUS(?:A)?\b|Los An
 if not native:
     us_names = names
 pools_by_name = {BEST:names, US:us_names}
+if native:
+    for g in cfg['proxy-groups']:
+        if g['name'].startswith('地区 · ') and g.get('filter'):
+            pattern = re.compile(g['filter'])
+            pools_by_name[g['name']] = [n for n in names if pattern.fullmatch(n)]
 
 def choices():
     ret = {}
     for g in cfg['proxy-groups']:
         k = g['name']
-        if k in (BEST, US, 'GLOBAL'):
+        if k in pools_by_name or k == 'GLOBAL':
             continue
         vals = list(g['proxies'])
         if not home:
             vals = [v for v in vals if v != H]
         vals = [v for v in vals if v not in pools_by_name or pools_by_name[v]]
         if native:
-            vals = [v for v in vals if not v.startswith('地区 · ') or v == US]
+            vals = [v for v in vals if not v.startswith('地区 · ') or pools_by_name.get(v)]
             if k in ('场景 · AI 服务', '大厂 · Cursor', '大厂 · Google', '大厂 · TikTok'):
                 vals = [v for v in vals if v not in names or v in us_names]
         if g.get('use'):
@@ -137,6 +150,9 @@ def endpoint(n):
 def egern():
     """Egern 保留独立的协议和端口动作。"""
     items = [{'socks5': dict(name=H, server=home['server'], port=home['port'], username=home['username'], password=home['password'], udp_relay=True)}] if home else []
+    for n in ss:
+        items.append({'shadowsocks': dict(name=n['name'], server=n['server'], port=n['port'],
+                      method=n['cipher'], password=n['password'], udp_relay=bool(n.get('udp')))})
     for n in socks:
         item = dict(name=n['name'], server=n['server'], port=n['port'], udp_relay=bool(n.get('udp')))
         if n.get('username'):
@@ -174,6 +190,8 @@ def textapp(q):
             text.append(f"socks5 = {endpoint(home)}, username={home['username']}, password={home['password']}, udp-relay=true, tag={H}")
         for n in hy:
             text.append(f"hysteria2 = {endpoint(n)}, password={n['password']}, salamander-password={n['obfs-password']}, tls-host={n['sni']}, tls-verification=true, udp-relay=true, tag={n['name']}")
+        for n in ss:
+            text.append(f"shadowsocks = {endpoint(n)}, method={n['cipher']}, password={n['password']}, udp-relay={str(bool(n.get('udp'))).lower()}, tag={n['name']}")
         for n in socks:
             credentials = f", username={n['username']}, password={n['password']}" if n.get('username') else ''
             text.append(f"socks5 = {endpoint(n)}{credentials}, udp-relay={str(bool(n.get('udp'))).lower()}, tag={n['name']}")
@@ -193,6 +211,8 @@ def textapp(q):
             text.append(f'''{H} = socks5,{home['server']},{home['port']},{home['username']},"{home['password']}",over-tls=false,udp=true,block-quic=true''')
         for n in hy:
             text.append(f'''{n['name']} = Hysteria2,{n['server']},{n['port']},"{n['password']}",sni={n['sni']},salamander-password="{n['obfs-password']}",skip-cert-verify=false,udp=true,block-quic=true''')
+        for n in ss:
+            text.append(f"{n['name']} = Shadowsocks,{n['server']},{n['port']},{n['cipher']},\"{n['password']}\",udp={str(bool(n.get('udp'))).lower()},block-quic=true")
         for n in socks:
             credentials = f",{n['username']},\"{n['password']}\"" if n.get('username') else ''
             text.append(f"{n['name']} = socks5,{n['server']},{n['port']}{credentials},udp={str(bool(n.get('udp'))).lower()},block-quic=true")
