@@ -8,5 +8,5 @@ python3 scripts/ci/dependency_snapshot.py emit --github-env "$lock"
 args=()
 while IFS= read -r value; do args+=(--build-arg "$value"); done < "$lock"
 tag=${IMAGE:-subconverter:candidate}
-docker build --platform linux/amd64 "${args[@]}" --build-arg SHA="${BUILD_SHA:-$(git rev-parse --short HEAD)}" --build-arg THREADS="${THREADS:-3}" -t "$tag-base" .
+docker build --platform linux/amd64 --build-arg NAS_PROFILES=1 "${args[@]}" --build-arg SHA="${BUILD_SHA:-$(git rev-parse --short HEAD)}" --build-arg THREADS="${THREADS:-3}" -t "$tag-base" .
 docker build --platform linux/amd64 -f deploy/nas/Dockerfile --build-arg BASE_IMAGE="$tag-base" -t "$tag" .

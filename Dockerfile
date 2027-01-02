@@ -297,7 +297,9 @@ LABEL \
   maintainer="Aethersailor"
 
 ENV TZ=Asia/Shanghai
-RUN apk add --no-cache ca-certificates tzdata && \
+ARG NAS_PROFILES=0
+RUN if [ "$NAS_PROFILES" = 1 ]; then apk add --no-cache python3 py3-yaml; fi && \
+    apk add --no-cache ca-certificates tzdata && \
     ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && \
     echo $TZ > /etc/timezone
 
