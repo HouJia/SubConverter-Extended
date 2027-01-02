@@ -19,11 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: node --test deploy/nas/profiles/*.test.mjs
-      - run: bash deploy/nas/build-candidate.sh
-      - run: |
-          python3 -m pip install --user PyYAML==6.0.2
-          bash deploy/nas/test-candidate.sh
+      - run: python3 -m pip install --user PyYAML==6.0.2
+      - run: bash deploy/nas/preflight.sh
       - run: |
           docker save "$IMAGE" | gzip -1 > image.tar.gz
           sha256sum image.tar.gz > SHA256SUMS

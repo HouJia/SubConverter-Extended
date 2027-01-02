@@ -23,18 +23,19 @@ test('同域私有订阅需要授权生成和撤销，禁止枚举，原文回�
  const root=mkdtempSync(tmpdir()+'/profiles-')
  const authorization='Bearer sample'
  const digest=createHash('sha256').update(authorization).digest('hex')
+ const loadProfile=body=>JSON.parse(body.split('#').at(-1))
  const server=storage(root,digest, fixture)
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
  try {
   const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'
-  const body='proxy-groups: []\nrules: [MATCH]\n'
-  const headers={authorization,'Content-Type':'application/octet-stream'}
+  const body=JSON.stringify({format:'clash',edition:'work',homeOnly:true,home:'socks5://home.example:1080',nodes:[],sources:[]})
+  const headers={authorization,'Content-Type':'application/json'}
   assert.equal((await fetch(url,{method:'POST',body})).status,403)
   assert.equal((await fetch(url,{method:'POST',headers,body:'bad'})).status,400)
   const r=await fetch(url,{method:'POST',body,headers})
   assert.equal(r.status,201)
   const file=url+await r.text()
-  assert.equal(await (await fetch(file)).text(),body)
+  assert.equal(loadProfile(await (await fetch(file)).text()).proxies[0].server,'home.example')
   assert.equal((await fetch(url)).status,403)
   assert.equal((await fetch(file,{method:'DELETE'})).status,403)
   assert.equal((await fetch(file,{method:'DELETE',headers})).status,204)
@@ -58,6 +59,9 @@ test('同源简称直达，拒绝空值与未知账号，重发不改旧地址',
   assert.equal((await submit('','home')).status,403)
   assert.equal((await submit('absent','home')).status,403)
   assert.equal((await submit('beta','work')).status,422)
+  const pair={edition:'work',sources:['https://example.org/default'],nodes:[],home:'socks5://home.example:1080',includeHome:true}
+  assert.equal((await fetch(url,{method:'POST',headers,body:JSON.stringify(pair)})).status,201)
+  assert.equal((await fetch(url,{method:'POST',headers,body:JSON.stringify({...pair,home:'socks5://other.example:1080'})})).status,403)
   const beta=await submit('beta','home')
   assert.equal(beta.status,201)
   const other=load(await (await fetch(url+await beta.text())).text())
@@ -125,10 +129,10 @@ test('编辑需要独立授权，预览不改记录，提交后同一地址读�
  const root=mkdtempSync(tmpdir()+'/profiles-')
  const authorization='Bearer editor'
  const digest=createHash('sha256').update(authorization).digest('hex')
- const server=storage(root,'0'.repeat(64),async data=>{
+ const server=storage(root,digest,async data=>{
    if (data.home.includes('invalid')) throw Error('invalid')
    return JSON.stringify(data)
- },digest)
+ })
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
  try {
    const url='http://127.0.0.1:'+server.address().port+'/subapi/profiles/v1/'

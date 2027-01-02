@@ -921,7 +921,7 @@ void BeastSession::process() {
       if (client_header && beast::iequals(name, client_header))
         forwarded.emplace_back(field.value());
       if (field.name() == http::field::host ||
-          field.name() == http::field::accept ||
+          (field.name() == http::field::accept && request.url != "/version") ||
           field.name() == http::field::accept_encoding ||
           name.substr(0, 6) == "LOCAL_" || name.substr(0, 7) == "REMOTE_")
         continue;

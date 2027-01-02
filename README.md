@@ -1,5 +1,7 @@
 # 自建订阅转换器
 
+推送之前在干净工作树运行 bash deploy/nas/preflight.sh。依赖 Node 24、Python 与 PyYAML、Docker。与 NAS 流水线共用入口，检查服务单测、完整 amd64 镜像、启动就绪、版本响应、转换和私有订阅。使用模拟输入，失败先修复并重跑。
+
 执行 bash deploy/nas/build-candidate.sh 从 scripts/ci/dependencies.lock.json 读取依赖。默认生成 linux/amd64 候选镜像。自有增量包括 /version.txt、反向代理子路径、ua 参数以及 Clash 的 list=true 平铺并保留模板。其他协议保留上游语义。指定 UA 之外的请求遵循上游默认行为，旧版自动轮换须单独验证。
 
 内置 config/houjia.local-template.ini 仅包含公共模板。复制 deploy/nas/pref.toml 至仓库外，设置管理凭据、对外规则集前缀、访问策略后只读挂载到 /base/pref.toml。管理面板认证不等于订阅访问控制。不要发布包含密钥的镜像。只绑定测试回环端口，运行 python3 scripts/run-subconverter-smoke.py --base-url http://127.0.0.1:端口。核对 401、规则组、真实节点兼容和回滚路径后再考虑切换。
@@ -14,7 +16,6 @@
 |---|---|
 | /subapi/sub | 转发到 25500 的 /sub，按参数转换。完整查询串可能含凭据，不能用作公开链接。 |
 | /subapi/profiles/v1/ | 网关直接转发至转换器 18531。输入保存在 /var/lib/subconverter/profiles，读取时由后端调用内部 /sub 并按客户端生成。 |
-| /terminal-profile/ | 外层网关从独立发布目录提供已验收的静态 YAML。终端维护工具负责发布和回退。 |
 
 Anywhere 输出独立节点列表，路由使用应用的 .arrs 文件。GET /version 接受 text/plain，浏览器仍显示版本页。
 
@@ -22,7 +23,7 @@ Anywhere 输出独立节点列表，路由使用应用的 .arrs 文件。GET /ve
 
 编辑密钥的 Bearer 摘要只读挂载在 /run/subconverter/editor.sha256。编辑接口仅接受同源 JSON，POST 地址加 /edit 读取输入及版本，POST 加 /preview 预览，PUT 原地址带 If-Match 提交。成功后同一地址返回新配置，失败保留原记录。下载地址本身没有编辑权限。
 
-网关使用 [专属路由](deploy/nas/profiles/gateway.conf)，只在 HTTPS 站点启用。加入转换器专用 Docker 网络，保持 18531 无宿主端口映射。日志映射只记录固定标签。容器只读挂载 /etc/subconverter/publish.sha256 和 /run/subconverter，后者含 inventory.json 与 geosite.dat。入口记录目录需由 UID 101 读写。密钥、节点和订阅记录均留在运行环境。
+网关使用 [专属路由](deploy/nas/profiles/gateway.conf)，只在 HTTPS 站点启用。加入转换器专用 Docker 网络，保持 18531 无宿主端口映射。日志映射只记录固定标签。容器只读挂载 /run/subconverter/editor.sha256 和 /run/subconverter，后者含 inventory.json 与 geosite.dat。入口记录目录需由 UID 101 读写。密钥、节点和订阅记录均留在运行环境。
 
 移动端精简版的 format 为 quanx、loon 或 egern。可选 includeHome 和 homeOnly。当前已登记的节点源使用两条 HY2，VLESS 尚未验证，遇到不同拓扑拒绝发布。不能把私有成品或节点数据加入镜像。更新时先核验新地址、节点轮换、旧路径关闭和日志脱敏。
 
